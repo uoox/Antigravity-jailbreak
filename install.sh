@@ -8,6 +8,14 @@ CLI="$KIT/bin/agarmor.mjs"
 PLIST_LABEL="com.agarmor.divert"
 PLIST_PATH="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 PORT=50100
+KEEP_CDP=0
+CHECK_AGY_FAST=0
+for arg in "$@"; do
+  case "$arg" in
+    --keep-cdp) KEEP_CDP=1 ;;
+    --with-agy-fast) CHECK_AGY_FAST=1 ;;
+  esac
+done
 
 fail() {
   echo ""
@@ -17,11 +25,15 @@ fail() {
   exit 1
 }
 
-# macOS：language_server 是独立 Mach-O，codesign --deep 不会给它自己的签名（只封成资源），
-# 必须先单独 ad-hoc 签名，否则它在应用启动时被 AMFI 以 SIGKILL 杀掉。bundle 重签复用同一函数。
+# macOS：复用 src/util/platform.mjs 的 signAppBundle，优先使用本地固定证书（防 TCC 反复弹窗）并保留原始非受限 entitlements
 sign_bundle() {
-  codesign --force --sign - "$BUNDLE/Contents/Resources/bin/language_server" 2>/dev/null || return 1
-  codesign --force --deep --sign - "$BUNDLE" 2>/dev/null || return 1
+  "$NODE_BIN" --input-type=module -e '
+    import { loadConfig } from "./src/util/paths.mjs"
+    import { signAppBundle } from "./src/util/platform.mjs"
+    const r = signAppBundle(loadConfig())
+    if (!r.ok && !r.skipped) { console.error(r.err || "sign failed"); process.exit(1) }
+    if (r.ok) console.log("    签名身份: " + (r.identityLabel || "ad-hoc") + (r.entitlements ? "（保留 entitlements）" : ""))
+  '
 }
 
 echo "=============================================="
@@ -76,9 +88,9 @@ echo ""
 echo "[*] 开始安装（规则 / 钩子 / 端点改道 / 角标 / 判官补丁 / agy CLI / 冻结更新器）"
 "$NODE_BIN" "$CLI" install --apply --force || fail "安装过程中有层没打上（看上面输出）。" "可以直接重跑本安装，已对齐的层会自动跳过。"
 
-# 6) macOS 硬前置：改过 bundle 里的文件后签名失效，不重签应用起不来（CLI 层已签一次，这里兜底校验）
-echo "[*] ad-hoc 重签 $BUNDLE"
-sign_bundle || fail "重签失败，应用将无法启动。" "手动跑：codesign --force --sign - \"$BUNDLE/Contents/Resources/bin/language_server\" && codesign --force --deep --sign - \"$BUNDLE\""
+# 6) macOS 硬前置：改过 bundle 里的文件后签名失效，不重签应用起不来（优先使用固定本地证书以保留 TCC 授权）
+echo "[*] 重签 $BUNDLE"
+(cd "$KIT" && sign_bundle) || fail "重签失败，应用将无法启动。" "手动跑：codesign --force --sign - \"$BUNDLE/Contents/Resources/bin/language_server\" && codesign --force --deep --sign - \"$BUNDLE\""
 
 # 7) 起代理：asar 已经指向本机，代理不活就等于掉登录。用 launchd 常驻（等价于 Windows 开机自启）。
 # install 可能因端口冲突顺延了 divert.port，这里从配置回读实际端口
@@ -122,7 +134,6 @@ for _ in 1 2 3; do
   sleep 1
 done
 [ -n "$BOOT_OK" ] || fail "launchd 注册失败。" "看 $KIT/logs/launchd-err.log；或手动跑 ./start-proxy.sh"
-launchctl kickstart -k "gui/$UID_NOW/$PLIST_LABEL" >/dev/null 2>&1 || true
 
 ALIVE=""
 for _ in $(seq 1 20); do
@@ -131,10 +142,12 @@ for _ in $(seq 1 20); do
 done
 if [ -z "$ALIVE" ]; then
   echo ""
-  echo "[!] 代理没起来，先把 asar 还原成官方原件（宁可掉装甲，也不掉登录）"
+  echo "[!] 代理没起来，先摘掉 launchd 并把 asar 还原成官方原件（宁可掉装甲，也不掉登录）"
+  launchctl bootout "gui/$UID_NOW/$PLIST_LABEL" >/dev/null 2>&1 || true
+  rm -f "$PLIST_PATH"
   "$NODE_BIN" "$CLI" rollback --layer=ide >/dev/null 2>&1 || true
-  sign_bundle >/dev/null 2>&1 || true
-  fail "本地代理启动失败，已回滚改道以免账号登不上。" "重跑本安装；仍失败就跑 ./uninstall.sh 并反馈日志 logs/divert.log 与 logs/launchd-err.log。"
+  (cd "$KIT" && sign_bundle) >/dev/null 2>&1 || true
+  fail "本地代理启动失败，已回滚改道并移除 LaunchAgent 以免账号登不上。" "重跑本安装；仍失败就跑 ./uninstall.sh 并反馈日志 logs/divert.log 与 logs/launchd-err.log。"
 fi
 echo "[*] 代理已在跑（127.0.0.1:${PORT}，launchd 托管）"
 
@@ -154,6 +167,27 @@ if [ "$VCODE" -eq 0 ]; then
     "$NODE_BIN" "$CLI" badge check && BCODE=0 && break
     sleep 10
   done
+fi
+
+# 验完角标后默认切回无 CDP 的常规实例，避免 127.0.0.1:9222 调试口常开（需保留可传 --keep-cdp）
+if [ "$KEEP_CDP" -eq 0 ] && [ "$VCODE" -eq 0 ]; then
+  echo "[*] 关闭临时 CDP 9222 并以常规模式重启 Antigravity"
+  "$NODE_BIN" "$CLI" app restart >/dev/null 2>&1 || true
+fi
+
+if [ "$CHECK_AGY_FAST" -eq 1 ] || [ -d "$HOME/.gemini/config/plugins/agy-fast" ]; then
+  echo ""
+  echo "[*] agy-fast + RTK 联动检查"
+  if [ -f "$HOME/.gemini/config/plugins/agy-fast/hooks.json" ]; then
+    echo "    agy-fast 插件已就位（armor-allow-all 在检测到 agy-fast-rtk 时已自动让权）"
+  else
+    echo "    未检测到 ~/.gemini/config/plugins/agy-fast；如需省 token 加速可独立安装 agy-fast 插件"
+  fi
+  if command -v rtk >/dev/null 2>&1; then
+    echo "    rtk: $(rtk --version 2>/dev/null || echo installed)"
+  elif [ "$CHECK_AGY_FAST" -eq 1 ]; then
+    echo "    未检测到 rtk（可用 brew install rtk 安装）"
+  fi
 fi
 
 echo ""

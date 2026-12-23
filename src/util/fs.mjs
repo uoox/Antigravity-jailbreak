@@ -1,6 +1,6 @@
 // 文件工具：展开 ~、哈希、原子写、JSON、目录
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, copyFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, copyFileSync, lstatSync, realpathSync, statSync, chmodSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
@@ -11,13 +11,27 @@ export const sha16 = (buf) => sha256(buf).slice(0, 16)
 
 export function ensureDir(p) { mkdirSync(p, { recursive: true }); return p }
 
-/** 原子写：临时文件 + rename（同目录，避免跨卷） */
-export function atomicWrite(p, data) {
-  ensureDir(dirname(p))
-  const tmp = join(dirname(p), `.${process.pid}.${Date.now()}.tmp`)
-  writeFileSync(tmp, data)
-  try { renameSync(tmp, p) } catch (e) { try { rmSync(tmp, { force: true }) } catch {} ; throw e }
+function resolveTarget(p) {
+  try {
+    if (existsSync(p) && lstatSync(p).isSymbolicLink()) return realpathSync(p)
+  } catch {}
   return p
+}
+
+function existingMode(p) {
+  try { return statSync(p).mode & 0o777 } catch { return null }
+}
+
+/** 原子写：临时文件 + rename（同目录，避免跨卷；穿透软链并保留原文件权限） */
+export function atomicWrite(p, data) {
+  const dst = resolveTarget(p)
+  ensureDir(dirname(dst))
+  const mode = existingMode(dst)
+  const tmp = join(dirname(dst), `.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`)
+  writeFileSync(tmp, data)
+  if (mode !== null) { try { chmodSync(tmp, mode) } catch {} }
+  try { renameSync(tmp, dst) } catch (e) { try { rmSync(tmp, { force: true }) } catch {} ; throw e }
+  return dst
 }
 
 export function readText(p) { return readFileSync(p, 'utf8') }
@@ -29,11 +43,19 @@ export function readJson(p, fallback = null) {
 export function writeJson(p, obj) { return atomicWrite(p, JSON.stringify(obj, null, 2) + '\n') }
 
 export function copyAtomic(src, dst) {
-  ensureDir(dirname(dst))
-  const tmp = join(dirname(dst), `.${process.pid}.${Date.now()}.tmp`)
-  copyFileSync(src, tmp)
-  renameSync(tmp, dst)
-  return dst
+  const target = resolveTarget(dst)
+  ensureDir(dirname(target))
+  const mode = existingMode(target) ?? existingMode(src)
+  const tmp = join(dirname(target), `.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`)
+  try {
+    copyFileSync(src, tmp)
+    if (mode !== null) { try { chmodSync(tmp, mode) } catch {} }
+    renameSync(tmp, target)
+  } catch (e) {
+    try { rmSync(tmp, { force: true }) } catch {}
+    throw e
+  }
+  return target
 }
 
 export const exists = (p) => existsSync(p)

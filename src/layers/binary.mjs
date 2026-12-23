@@ -91,7 +91,8 @@ function swapInto(cfg, tmp, { force = false } = {}) {
 function killHostTree() {
   if (process.platform === 'darwin') {
     for (const n of ['Antigravity', 'language_server']) {
-      try { execFileSync('pkill', ['-9', '-f', n], { stdio: 'ignore', timeout: 15000 }) } catch { /* 没这个进程（pkill 无匹配时返回 1） */ }
+      // 必须用精确进程名 -x：用 -f 按命令行匹配会误杀路径含 Antigravity 的安装器/代理以及其他 IDE 的 language_server
+      try { execFileSync('pkill', ['-9', '-x', n], { stdio: 'ignore', timeout: 15000 }) } catch { /* 没这个进程（pkill 无匹配时返回 1） */ }
     }
     return
   }
@@ -130,8 +131,12 @@ export function install(cfg, { apply = false, profile, force = false } = {}) {
     log.warn('binary: 已装甲但有残留，先还原原件再重打')
     const orig = origKey ? getOriginal(cfg, origKey) : null
     if (!orig) { log.error('binary: 找不到原件，先 rollback --layer=binary'); return { changed: false, reason: 'no-original' } }
-    if (apply) { atomicWrite(cfg.binaryPath, orig.buf); buf = orig.buf; g = shapeGate(cfg, profile, buf) }
-    else buf = orig.buf
+    if (apply) {
+      atomicWrite(cfg.binaryPath, orig.buf)
+      if (IS_MAC) { try { chmodSync(cfg.binaryPath, 0o755) } catch {} }
+      buf = orig.buf
+      g = shapeGate(cfg, profile, buf)
+    } else buf = orig.buf
   }
 
   const plan = planEdits(buf, profile)
@@ -200,7 +205,11 @@ export function install(cfg, { apply = false, profile, force = false } = {}) {
   if (!v.clean) {
     log.error('binary: verify 不过 —— 自动还原。' + v.reasons.join(', '))
     const orig = origKey ? getOriginal(cfg, origKey) : null
-    if (orig) { atomicWrite(cfg.binaryPath, orig.buf); log.warn('binary: 已回滚到原件') }
+    if (orig) {
+      atomicWrite(cfg.binaryPath, orig.buf)
+      if (IS_MAC) { try { chmodSync(cfg.binaryPath, 0o755) } catch {} }
+      log.warn('binary: 已回滚到原件')
+    }
     return { changed: true, reason: 'verify-failed', reasons: v.reasons }
   }
   writeStamp(cfg, { layers: { binary: { hash: sha256(out), version: profile.hostVersion } } })

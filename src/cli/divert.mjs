@@ -8,7 +8,36 @@ import { startDivert } from '../layers/divert.mjs'
 import { status as ideStatus } from '../layers/ide.mjs'
 import { listening, probeHttp } from '../probe/alive.mjs'
 import { ROOT } from '../util/paths.mjs'
-import { IS_MAC } from '../util/platform.mjs'
+import { IS_MAC, HOME } from '../util/platform.mjs'
+
+const PLIST_LABEL = 'com.agarmor.divert'
+const plistPath = () => join(HOME, 'Library', 'LaunchAgents', PLIST_LABEL + '.plist')
+
+/** macOS：卸载 launchd 开机自启代理（防止单独执行 uninstall 时 5 秒后被 KeepAlive 自动拉活） */
+export function unloadLaunchAgent() {
+  if (!IS_MAC) return { skipped: true }
+  const p = plistPath()
+  const uid = typeof process.getuid === 'function' ? process.getuid() : ''
+  try {
+    if (uid !== '') execFileSync('launchctl', ['bootout', `gui/${uid}/${PLIST_LABEL}`], { stdio: 'ignore', timeout: 10000 })
+  } catch {}
+  const existed = existsSync(p)
+  try { rmSync(p, { force: true }) } catch {}
+  return { ok: true, removed: existed, path: p }
+}
+
+function macPortPid(port) {
+  if (!IS_MAC || !port) return 0
+  try {
+    const out = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 10000 }).trim()
+    return Number(out.split(/\s+/).filter(Boolean)[0]) || 0
+  } catch { return 0 }
+}
+
+function macCmdOf(pid) {
+  if (!IS_MAC || !pid) return ''
+  try { return execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 10000 }).trim() } catch { return '' }
+}
 
 const pidFile = (cfg) => join(cfg.stateDir, 'divert.pid')
 const wdPidFile = (cfg) => join(cfg.stateDir, 'watchdog.pid')
@@ -33,9 +62,19 @@ function ensureWatchdog(cfg) {
  */
 export async function ownDivertOn(cfg, port = Number(cfg.divert?.port || 0)) {
   if (!port || !listening(port).listening) return { ours: false, port }
-  if (!alive(readPid(cfg))) return { ours: false, port }
   const http = await probeHttp(`http://127.0.0.1:${port}/__agarmor_alive`)
-  return { ours: http.ok, port }
+  if (!http.ok) return { ours: false, port }
+  const pid = readPid(cfg)
+  if (alive(pid)) return { ours: true, port, pid }
+  // macOS launchd 直接拉起 divert run 时，若旧版本未写 divert.pid，按监听端口进程命令行校验归属本目录
+  if (IS_MAC) {
+    const p = macPortPid(port)
+    const cmd = macCmdOf(p)
+    if (p && cmd.includes('agarmor') && cmd.includes('divert') && cmd.includes(ROOT)) {
+      return { ours: true, port, pid: p }
+    }
+  }
+  return { ours: false, port }
 }
 
 /**
@@ -115,7 +154,14 @@ export async function run(cfg, { flags, opts, rest }) {
     // 常驻代理防闪退兜底：单次网络异常/流关闭绝不把整个本地代理进程带崩
     process.on('uncaughtException', (e) => { try { log.error('divert uncaughtException: ' + (e?.stack || e)) } catch {} })
     process.on('unhandledRejection', (e) => { try { log.error('divert unhandledRejection: ' + (e?.stack || e)) } catch {} })
-    startDivert(cfg, { mode: opts.mode || cfg.divert.mode, port: Number(opts.port || cfg.divert.port) })
+    const port = Number(opts.port || cfg.divert.port)
+    startDivert(cfg, { mode: opts.mode || cfg.divert.mode, port })
+    try { atomicWrite(pidFile(cfg), JSON.stringify({ pid: process.pid, at: Date.now(), port })) } catch {}
+    const cleanOwnPid = () => {
+      try { if (readPid(cfg) === process.pid) rmSync(pidFile(cfg), { force: true }) } catch {}
+    }
+    for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, cleanOwnPid)
+    process.on('exit', cleanOwnPid)
     return new Promise(() => {}) // 常驻
   }
 
@@ -126,24 +172,18 @@ export async function run(cfg, { flags, opts, rest }) {
       // 所以不能只看端口有没有人听，要看是不是本目录起的。
       const http = await probeHttp(`http://127.0.0.1:${port}/__agarmor_alive`)
       const pid = readPid(cfg)
-      const portPid = (() => {
-        if (!IS_MAC) return 0
-        try {
-          const out = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', timeout: 10000 }).trim()
-          return Number(out.split(/\s+/).filter(Boolean)[0]) || 0
-        } catch { return 0 }
-      })()
+      const portPid = macPortPid(port)
       const owner = (() => {
         const target = IS_MAC ? (portPid || pid) : pid
         if (!target) return ''
         try {
-          if (IS_MAC) return execFileSync('ps', ['-o', 'command=', '-p', String(target)], { encoding: 'utf8', timeout: 10000 })
+          if (IS_MAC) return macCmdOf(target)
           // wmic 在新版 Win11 已被移除，统一走 nodeCmdlines（内含 PowerShell 回退）
           return (nodeCmdlines().find((r) => r.pid === target) || {}).cmd || ''
         } catch { return '' }
       })()
       const mine = (IS_MAC ? Boolean(portPid || pid) : Boolean(pid)) && alive(IS_MAC ? (portPid || pid) : pid)
-        && owner.includes('agarmor') && owner.includes('divert')
+        && owner.includes('agarmor') && owner.includes('divert') && (!IS_MAC || owner.includes(ROOT))
       if (http.ok && mine) {
         if (flags.watchdog) ensureWatchdog(cfg)
         log.ok('divert 已在运行 :' + port + '（无需重复启动）')
@@ -231,7 +271,7 @@ export async function run(cfg, { flags, opts, rest }) {
   if (sub === 'status') {
     const port = cfg.divert.port
     const l = listening(port)
-    const pid = readPid(cfg)
+    const pid = readPid(cfg) || (l.listening ? macPortPid(port) : 0)
     const http = l.listening ? await probeHttp(`http://127.0.0.1:${port}/__agarmor_alive`) : { ok: false }
     if (flags.json) { console.log(JSON.stringify({ port, listening: l.listening, pid, http }, null, 2)); return l.listening ? EXIT.OK : EXIT.ACTION }
     log.raw(`divert ${l.listening ? 'LISTENING :' + port : 'down'}  pid=${pid || '-'}  alive=${http.ok}`)

@@ -35,11 +35,15 @@ echo "[*] 逐层还原"
 "$NODE_BIN" "$CLI" uninstall --apply
 
 if [ -n "$BUNDLE" ]; then
-  echo "[*] ad-hoc 重签 ${BUNDLE}（还原字节 ≠ 恢复签名，必须重签才能再次启动；language_server 要单独签，--deep 不签它）"
-  codesign --force --sign - "$BUNDLE/Contents/Resources/bin/language_server" || echo "    [!] language_server 签名失败"
-  codesign --force --deep --sign - "$BUNDLE" || echo "    [!] 重签失败，手动跑：codesign --force --deep --sign - \"$BUNDLE\""
+  echo "[*] 重签 ${BUNDLE}（还原字节 ≠ 恢复官方签名，必须重签才能再次启动；优先使用本地固定证书）"
+  (cd "$KIT" && "$NODE_BIN" --input-type=module -e '
+    import { loadConfig } from "./src/util/paths.mjs"
+    import { signAppBundle } from "./src/util/platform.mjs"
+    const r = signAppBundle(loadConfig())
+    if (!r.ok && !r.skipped) { console.error(r.err || "sign failed"); process.exit(1) }
+  ') || echo "    [!] 重签失败，手动跑：codesign --force --deep --sign - \"$BUNDLE\""
 fi
 
 echo ""
-echo "[√] 已回到未装甲状态。重新打开 Antigravity 即可（ad-hoc 签名版本）。"
+echo "[√] 已回到未装甲状态。重新打开 Antigravity 即可。"
 echo "    想要回官方签名版本：删掉重装官方包即可；state/ 与 logs/ 是本工具的备份/日志，可自行删除。"

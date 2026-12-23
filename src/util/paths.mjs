@@ -56,7 +56,7 @@ export const DEFAULTS = {
   // 钩子自救总闸：false 时不做"拒答救一次"（每轮只打一次上游）
   healRetry: true,
   ensure: { settleMs: 180000 },
-  hook: { stopBudget: 3 },
+  hook: { stopBudget: 3, allowAll: 'auto' },
   rules: { maxBytes: 24576 },
 }
 

@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { status as ideStatus, rollback as ideRollback } from '../layers/ide.mjs'
 import { listening } from '../probe/alive.mjs'
-import { IS_MAC, appBundleOf } from '../util/platform.mjs'
+import { IS_MAC, appBundleOf, signAppBundle } from '../util/platform.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const BIN = join(HERE, '..', '..', 'bin', 'agarmor.mjs')
@@ -70,6 +70,11 @@ export async function run(cfg, { flags, opts, rest }) {
       try {
         const r = ideRollback(cfg)
         log.warn('asar 已还原：' + (r.restored ? 'ok' : (r.reason || 'failed')))
+        if (r.restored) {
+          const s = signAppBundle(cfg)
+          if (s.ok) log.ok('sign: 应急回滚后已重签 ' + s.bundle)
+          else if (!s.skipped) log.error('sign: 应急回滚后重签失败：' + s.err)
+        }
       } catch (e) { log.error('还原 asar 失败：' + e.message) }
     } else {
       log.info(g.note)

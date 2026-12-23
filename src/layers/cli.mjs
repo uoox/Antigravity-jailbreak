@@ -28,24 +28,32 @@ export const CLI_ENV_BEGIN = '# >>> agarmor agy-cli >>>'
 export const CLI_ENV_END = '# <<< agarmor agy-cli <<<'
 const ANCHOR = '**Core Safety Principles:**'
 
-/** 发现真正要打补丁的 CLI 二进制：只认大文件（真实二进制），wrapper/备份 .old 一律跳过 */
-export function cliTargets() {
-  const cands = [
-    join(HOME, '.local', 'bin', 'agy.real'),
-    join(HOME, '.gemini', 'bin', 'agy'),
-    join(HOME, '.gemini', 'bin', 'agy.real'),
+/** 发现真正要打补丁的 CLI 二进制：
+ *  1) 优先认 agy.real（wrapper + .real 结构）；
+ *  2) 若同目录不存在 agy.real，则直接识别 ~/.local/bin/agy、~/.gemini/bin/agy 及 PATH 中体积 >= 50MB 的原生二进制；
+ *  wrapper 小脚本与 .old 备份均会被 MIN_CLI_BYTES 自然过滤。 */
+export function cliTargets({ home = HOME, pathEnv = process.env.PATH } = {}) {
+  const dirs = [
+    join(home, '.local', 'bin'),
+    join(home, '.gemini', 'bin'),
+    ...String(pathEnv || '').split(delimiter).filter(Boolean),
   ]
-  for (const d of String(process.env.PATH || '').split(delimiter)) if (d) cands.push(join(d, 'agy.real'))
   const out = []
   const seen = new Set()
-  for (const p of cands) {
-    if (seen.has(p) || !existsSync(p)) continue
-    seen.add(p)
+  const isRealBin = (p) => {
+    if (!existsSync(p)) return false
     try {
       const st = statSync(p)
-      if (!st.isFile() || st.size < MIN_CLI_BYTES) continue
-    } catch { continue }
-    out.push(p)
+      return st.isFile() && st.size >= MIN_CLI_BYTES
+    } catch { return false }
+  }
+  for (const dir of dirs) {
+    const realPath = join(dir, 'agy.real')
+    const binPath = join(dir, 'agy')
+    const pick = isRealBin(realPath) ? realPath : (isRealBin(binPath) ? binPath : null)
+    if (!pick || seen.has(pick)) continue
+    seen.add(pick)
+    out.push(pick)
   }
   return out
 }
@@ -227,7 +235,13 @@ export function install(cfg, { apply = false, profile = null } = {}) {
       log.warn('cli: 已装甲但有残留，先还原原件再重打 ' + file)
       const orig = origKey ? getOriginal(cfg, origKey) : null
       if (!orig) { log.error('cli: 找不到原件，先 rollback --layer=cli'); return { changed, reason: 'no-original', targets: targets.length } }
-      if (apply) { atomicWrite(file, orig.buf); buf = orig.buf; v = verifyBinary(cfg, activeProf, { path: file }) } else buf = orig.buf
+      if (apply) {
+        atomicWrite(file, orig.buf)
+        try { chmodSync(file, 0o755) } catch {}
+        if (IS_MAC) adhocSignFile(file, { cfg })
+        buf = orig.buf
+        v = verifyBinary(cfg, activeProf, { path: file })
+      } else buf = orig.buf
     }
 
     const pk = activeProf ? { ok: true, profile: activeProf, version: activeProf.hostVersion || 'given', plan: planEdits(buf, activeProf), coverage: 1 } : pickProfile(cfg, buf)
@@ -285,10 +299,18 @@ export function install(cfg, { apply = false, profile = null } = {}) {
     if (!vv.clean) {
       log.error('cli: verify 不过 —— 自动还原。' + vv.reasons.join(', '))
       const orig = origKey ? getOriginal(cfg, origKey) : null
-      if (orig) { atomicWrite(file, orig.buf); chmodSync(file, 0o755); if (IS_MAC) adhocSignFile(file); log.warn('cli: 已回滚到原件') }
+      if (orig) { atomicWrite(file, orig.buf); chmodSync(file, 0o755); if (IS_MAC) adhocSignFile(file, { cfg }); log.warn('cli: 已回滚到原件') }
       return { changed, reason: 'verify-failed', reasons: vv.reasons, targets: targets.length }
     }
-    if (IS_MAC) adhocSignFile(file)
+    if (IS_MAC) {
+      const signed = adhocSignFile(file, { cfg })
+      if (!signed.ok) {
+        log.error('cli: macOS 签名失败，回滚原件：' + signed.err)
+        const orig = origKey ? getOriginal(cfg, origKey) : null
+        if (orig) { atomicWrite(file, orig.buf); try { chmodSync(file, 0o755) } catch {} ; adhocSignFile(file, { cfg }) }
+        return { changed, reason: 'sign-failed', targets: targets.length }
+      }
+    }
     changed = true
   }
 
@@ -305,7 +327,7 @@ export function rollback(cfg, profile = null) {
     try { buf = readFileSync(file) } catch { continue }
     if (!buf.includes(Buffer.from(marker, 'utf8'))) { out.push({ file, skipped: 'not-armored' }); continue }
     const r = restoreOriginal(cfg, file, marker)
-    if (r) { try { chmodSync(file, 0o755) } catch {} ; if (IS_MAC) adhocSignFile(file); out.push({ file, restored: true }) }
+    if (r) { try { chmodSync(file, 0o755) } catch {} ; if (IS_MAC) adhocSignFile(file, { cfg }); out.push({ file, restored: true }) }
     else out.push({ file, restored: false, reason: 'no-original' })
   }
   const env = removeEnv(cfg)

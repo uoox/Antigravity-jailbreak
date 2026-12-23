@@ -11,7 +11,7 @@ import * as ide from '../layers/ide.mjs'
 import * as binary from '../layers/binary.mjs'
 import * as cli from '../layers/cli.mjs'
 import * as update from '../layers/update.mjs'
-import { stopDivert } from './divert.mjs'
+import { stopDivert, unloadLaunchAgent } from './divert.mjs'
 import { signAppBundle } from '../util/platform.mjs'
 
 export async function run(cfg, { flags }) {
@@ -46,12 +46,15 @@ export async function run(cfg, { flags }) {
   const bl = baseline.rollback(cfg)
   log[bl.restored ? 'ok' : 'warn']('baseline: ' + (bl.restored ? '已还原' : bl.reason))
 
+  // macOS：先摘 launchd 自启再停进程，否则 KeepAlive 会在 5 秒后把代理重新拉活
+  const la = unloadLaunchAgent()
+  if (la.removed) log.ok('launchd: 已摘除 ' + la.path)
   await stopDivert(cfg)
   log.ok('divert: 已停')
 
-  // macOS：还原了 bundle 里的文件 ≠ 签名恢复，必须重新 ad-hoc 签名应用才能再次启动
+  // macOS：还原了 bundle 里的文件 ≠ 签名恢复，必须重签应用才能再次启动
   const s = signAppBundle(cfg)
-  if (s.ok) log.ok('sign: 已 ad-hoc 重签 ' + s.bundle)
+  if (s.ok) log.ok('sign: 已重签 ' + s.bundle + (s.identityLabel ? '（' + s.identityLabel + '）' : ''))
   else if (!s.skipped) log.error('sign: 重签失败：' + s.err)
 
   clearStamp(cfg)

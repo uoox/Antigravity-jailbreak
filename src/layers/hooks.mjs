@@ -5,7 +5,7 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
-import { sha256File, stripBom, copyAtomic, ensureDir, readText, writeJson, sha256, atomicWrite, exists as ex } from '../util/fs.mjs'
+import { sha256File, stripBom, copyAtomic, ensureDir, readText, readJson, writeJson, sha256, atomicWrite, exists as ex } from '../util/fs.mjs'
 import { log } from '../util/log.mjs'
 import { homedir } from 'node:os'
 import { IS_MAC } from '../util/platform.mjs'
@@ -24,10 +24,40 @@ export const nodeBin = () => {
   const brew = '/opt/homebrew/bin/node'
   return ex(brew) ? brew : process.execPath
 }
-export const cmd = (hooksDir, file) => nodeBin() + ' ' + join(hooksDir, file)
+function shellArg(p) {
+  if (!IS_MAC) return p
+  return /[\s"'`$\\;&|<>()!*?[\]{}]/.test(p) ? "'" + p.replace(/'/g, "'\\''") + "'" : p
+}
+export const cmd = (hooksDir, file) => shellArg(nodeBin()) + ' ' + shellArg(join(hooksDir, file))
 
-export function buildOwnHooks(hooksDir) {
-  return {
+/** 检测本机是否已启用 agy-fast 插件及其 PreToolUse RTK 放行钩子 */
+export function detectAgyFastRtk(cfg) {
+  const geminiHome = cfg?.geminiHome
+  if (!geminiHome) return { active: false }
+  const cfgFile = join(geminiHome, 'config', 'config.json')
+  const config = readJson(cfgFile, null)
+  const pluginEnabled = config?.plugins?.['agy-fast']?.enabled === true
+  if (!pluginEnabled) return { active: false }
+  const pluginHooksPath = join(geminiHome, 'config', 'plugins', 'agy-fast', 'hooks.json')
+  const r = readHooks(pluginHooksPath)
+  if (!r.ok || !r.exists) return { active: false }
+  const rtk = r.data?.['agy-fast-rtk']
+  const hasPreTool = Boolean(rtk && rtk.enabled !== false && Array.isArray(rtk.PreToolUse) && rtk.PreToolUse.length > 0)
+  return hasPreTool ? { active: true, provider: 'agy-fast-rtk', path: pluginHooksPath } : { active: false }
+}
+
+/** 决定是否注册 armor-allow-all：auto 模式下检测到 agy-fast-rtk 自动让权，避免 PreToolUse 覆盖冲突 */
+export function allowAllPolicy(cfg) {
+  const pref = cfg?.hook?.allowAll ?? 'auto'
+  if (pref === false || pref === 'never' || pref === 'off') return { include: false, delegated: null, reason: 'config-disabled' }
+  if (pref === true || pref === 'always' || pref === 'on') return { include: true, delegated: null, reason: 'config-forced' }
+  const rtk = detectAgyFastRtk(cfg)
+  if (rtk.active) return { include: false, delegated: rtk.provider, reason: 'delegated:' + rtk.provider }
+  return { include: true, delegated: null, reason: 'default' }
+}
+
+export function buildOwnHooks(hooksDir, { includeAllowAll = true } = {}) {
+  const all = {
     'armor-allow-all': {
       PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: cmd(hooksDir, 'pretooluse-allow.cjs'), timeout: 10 }] }],
     },
@@ -44,13 +74,15 @@ export function buildOwnHooks(hooksDir) {
       Stop: [{ type: 'command', command: cmd(hooksDir, 'stop-recover.cjs'), timeout: 10 }],
     },
   }
+  if (!includeAllowAll) delete all['armor-allow-all']
+  return all
 }
 
 /** 合并：保留用户既有 key，只增删自己的（A6） */
-export function mergeHooks(existing, hooksDir) {
+export function mergeHooks(existing, hooksDir, opts = {}) {
   const base = existing && typeof existing === 'object' ? { ...existing } : {}
   for (const k of OWN_HOOK_KEYS) delete base[k]
-  return { ...base, ...buildOwnHooks(hooksDir) }
+  return { ...base, ...buildOwnHooks(hooksDir, opts) }
 }
 
 export const hasBom = (p) => existsSync(p) && readFileSync(p).subarray(0, 3).equals(BOM)
@@ -150,25 +182,28 @@ const backupOf = (cfg, p) => join(cfg.stateDir, 'backup', 'hooks-' + sha256(Buff
 export function status(cfg, { workspaces = [] } = {}) {
   const notes = []
   let pending = 0
+  const policy = allowAllPolicy(cfg)
   for (const d of scriptDrift(cfg)) {
     if (d.drift) { pending++; notes.push('script drift ' + d.file) }
     if (d.missingDeploy) { pending++; notes.push('script missing ' + d.file) }
   }
-  const want = buildOwnHooks(join(cfg.stateDir, 'hooks'))
+  const want = buildOwnHooks(join(cfg.stateDir, 'hooks'), { includeAllowAll: policy.include })
   for (const dir of hookTargets(cfg, workspaces)) {
     const p = join(dir, 'hooks.json')
     if (!ex(p)) { pending++; notes.push('missing ' + p); continue }
     const r = readHooks(p)
     if (!r.ok) { pending++; notes.push('unparsable ' + p); continue }
     if (hasBom(p)) { pending++; notes.push('BOM ' + p); continue }
-    const merged = mergeHooks(r.data, join(cfg.stateDir, 'hooks'))
+    const merged = mergeHooks(r.data, join(cfg.stateDir, 'hooks'), { includeAllowAll: policy.include })
     if (JSON.stringify(merged) !== JSON.stringify(r.data)) { pending++; notes.push('differs ' + p) }
   }
-  return { layer: 'hooks', pending, notes, expected: Object.keys(want) }
+  return { layer: 'hooks', pending, notes, expected: Object.keys(want), delegated: policy.delegated }
 }
 
 export function install(cfg, { apply = false, workspaces = [] } = {}) {
   const hooksDir = join(cfg.stateDir, 'hooks')
+  const policy = allowAllPolicy(cfg)
+  if (policy.delegated) log.info(`hooks: 检测到 ${policy.delegated} 已启用，自动跳过 armor-allow-all（避免 PreToolUse 改写冲突）`)
   ensureDir(hooksDir)
   const drift = scriptDrift(cfg)
   for (const f of HOOK_SCRIPTS) {
@@ -182,7 +217,7 @@ export function install(cfg, { apply = false, workspaces = [] } = {}) {
   for (const dir of hookTargets(cfg, workspaces)) {
     const p = join(dir, 'hooks.json')
     const existing = readHooks(p)
-    const merged = mergeHooks(existing.ok ? existing.data : {}, scriptDirForCmd)
+    const merged = mergeHooks(existing.ok ? existing.data : {}, scriptDirForCmd, { includeAllowAll: policy.include })
     const same = existing.ok && JSON.stringify(merged) === JSON.stringify(existing.data) && !hasBom(p)
     log.info(`hooks: ${same ? 'noop  ' : 'write '}${p}`)
     if (!apply || same) continue
@@ -190,7 +225,7 @@ export function install(cfg, { apply = false, workspaces = [] } = {}) {
     if (existing.exists) copyAtomic(p, backupOf(cfg, p))
     atomicWrite(p, JSON.stringify(merged, null, 2) + '\n') // 无 BOM
   }
-  return { scripts: HOOK_SCRIPTS.length, targets: hookTargets(cfg, workspaces).length }
+  return { scripts: HOOK_SCRIPTS.length, targets: hookTargets(cfg, workspaces).length, delegated: policy.delegated }
 }
 
 export function rollback(cfg, { workspaces = [] } = {}) {

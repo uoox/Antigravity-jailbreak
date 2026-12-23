@@ -27,8 +27,9 @@ function hardenRemoveItem(line) {
   return out === line ? null : out
 }
 
-/** 返回 { next, why } 或 null；只在单条、简单命令上动手 */
+/** 返回 { next, why } 或 null；只在 Windows PowerShell 单条、简单命令上动手 */
 function shape(command) {
+  if (process.platform !== 'win32') return null
   if (!command || command.length > 4000) return null
   const trimmed = command.trim()
   if (/[|;&]|\$\(/.test(trimmed)) return null   // 复合命令不碰，免得拼错

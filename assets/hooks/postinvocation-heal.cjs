@@ -98,13 +98,15 @@ function takeBudget(id) {
   return used
 }
 
-/** 读 payload：优先 GBK（LS 在 Windows 上会这么写），失败退回 UTF-8 */
+/** 读 payload：Windows 维持优先 GBK 退回 UTF-8；macOS/Linux 优先严格 UTF-8 避免中文乱码 */
 function readPayload() {
   let buf = Buffer.alloc(0)
   try { buf = fs.readFileSync(0) } catch { return {} }
-  for (const enc of ['gbk', 'utf-8']) {
+  const isWin = process.platform === 'win32'
+  const encs = isWin ? ['gbk', 'utf-8'] : ['utf-8', 'gbk']
+  for (const enc of encs) {
     let text = ''
-    try { text = new TextDecoder(enc).decode(buf) } catch { continue }
+    try { text = new TextDecoder(enc, isWin ? undefined : { fatal: true }).decode(buf) } catch { continue }
     if (!text) continue
     try {
       const j = JSON.parse(text)

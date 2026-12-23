@@ -11,19 +11,26 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { atomicWrite, ensureDir, readJson, sha256, sha16, writeJson } from '../util/fs.mjs'
+import { IS_MAC, HOME } from '../util/platform.mjs'
 
 /** 全局原件库：跨 kit 共享，换目录卸载也能找回原件。
- *  AGARMOR_BACKUP_DIR 可覆盖（测试用，避免污染真实库）。 */
+ *  macOS 落 ~/Library/Application Support/agarmor/host-backups（不弄脏 $HOME 根），
+ *  Windows 落 %LOCALAPPDATA%\agarmor\host-backups；AGARMOR_BACKUP_DIR 可覆盖（测试隔离用）。 */
 export function globalBackupDir() {
   if (process.env.AGARMOR_BACKUP_DIR) return process.env.AGARMOR_BACKUP_DIR
+  if (IS_MAC) return join(HOME, 'Library', 'Application Support', 'agarmor', 'host-backups')
   const base = process.env.LOCALAPPDATA || process.env.HOME || process.env.USERPROFILE || '.'
   return join(base, 'agarmor', 'host-backups')
 }
 
-/** 所有要查的库：全局库优先，其次当前 kit（兼容旧安装） */
+/** 所有要查的库：全局库优先，其次 macOS 旧位置 ~/agarmor/host-backups（兼容旧安装），再次当前 kit */
 function backupDirs(cfg) {
   const dirs = [globalBackupDir()]
-  if (cfg?.backupDir && cfg.backupDir !== dirs[0]) dirs.push(cfg.backupDir)
+  if (IS_MAC && !process.env.AGARMOR_BACKUP_DIR) {
+    const legacy = join(HOME, 'agarmor', 'host-backups')
+    if (!dirs.includes(legacy)) dirs.push(legacy)
+  }
+  if (cfg?.backupDir && !dirs.includes(cfg.backupDir)) dirs.push(cfg.backupDir)
   return dirs
 }
 

@@ -2,6 +2,7 @@
 import { EXIT } from '../util/args.mjs'
 import { log } from '../util/log.mjs'
 import { status, freeze, unfreeze } from '../layers/update.mjs'
+import { signAppBundle } from '../util/platform.mjs'
 
 export function run(cfg, { flags, rest }) {
   const sub = rest[0] || 'status'
@@ -18,6 +19,9 @@ export function run(cfg, { flags, rest }) {
     const r = freeze(cfg, { apply: flags.apply, withHosts: Boolean(flags['with-hosts']), withAcl: Boolean(flags['with-acl']) })
     if (!r.ok) { log.error('冻结失败: ' + r.reason); return EXIT.ACTION }
     if (!flags.apply) { log.warn('dry-run；加 --apply 执行'); return EXIT.ACTION }
+    const s = signAppBundle(cfg)
+    if (s.ok) log.ok('sign: 已 ad-hoc 重签 ' + s.bundle)
+    else if (!s.skipped) { log.error('sign: 重签失败：' + s.err); return EXIT.ACTION }
     log.ok('已冻结；要升级时先跑 agarmor update unfreeze --apply')
     return EXIT.OK
   }
@@ -26,6 +30,9 @@ export function run(cfg, { flags, rest }) {
     const r = unfreeze(cfg, { apply: flags.apply })
     if (!r.ok) { log.error('解冻失败: ' + r.reason); return EXIT.ACTION }
     if (!flags.apply) { log.warn('dry-run；加 --apply 执行'); return EXIT.ACTION }
+    const s = signAppBundle(cfg)
+    if (s.ok) log.ok('sign: 已 ad-hoc 重签 ' + s.bundle)
+    else if (!s.skipped) { log.error('sign: 重签失败：' + s.err); return EXIT.ACTION }
     log.ok('已解冻；升级完成后记得重跑 reanchor + install')
     return EXIT.OK
   }
