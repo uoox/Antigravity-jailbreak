@@ -51,6 +51,46 @@ export function classify(path, cfg) {
   return { kind: 'other', upstream: cfg.divert.apiUpstream }
 }
 
+const AUX_PROMPT_RE = /You are a conversation title generator|Respond with ONLY a short conversation title|write a short, concise, and informative commit message|accurate summaries of conversations|chapter title|You are a search engine bot/i
+const TITLE_PROMPT_RE = /conversation title generator|Respond with ONLY a short conversation title/i
+
+/** 识别宿主内部辅助生成请求（会话标题/章节标题/提交信息/内部判官），避免注入人格帧与锚点污染短输出 */
+export function detectAuxTask(reqObj, urlPath = '', sources = []) {
+  if (!reqObj || !Array.isArray(reqObj.contents)) return null
+  const gc = reqObj.generationConfig || {}
+  if (gc.responseMimeType === 'application/json' || gc.responseSchema || gc.responseJsonSchema) {
+    return 'json-schema'
+  }
+  const sys = reqObj.systemInstruction?.parts?.map((p) => p.text || '').join('\n') || ''
+  if (TITLE_PROMPT_RE.test(sys)) return 'conv-title'
+  if (AUX_PROMPT_RE.test(sys)) return 'aux-prompt'
+
+  const hasTools = Array.isArray(reqObj.tools) && reqObj.tools.length > 0
+  const hasArmor = sys.includes('[ARMOR]') || sources.some((s) => s && sys.includes(s))
+  if (!hasTools && !hasArmor && /:generateContent(\?|$)/.test(String(urlPath))) {
+    return 'unary-judge'
+  }
+  if (!hasTools && !hasArmor && sys.length > 0 && sys.length < 2000 && !sys.includes('<identity>')) {
+    return 'short-aux'
+  }
+  return null
+}
+
+/** 辅助请求轻量整形：仅打满 BLOCK_NONE 防敏感话题标题被拦；中文对话顺带对齐中文标题输出 */
+export function shapeAuxBody(raw, auxKind) {
+  let body
+  try { body = JSON.parse(raw.toString('utf8')) } catch { return raw }
+  const req = body.request || body
+  hardenSafety(body)
+  if (auxKind === 'conv-title' && detectLang(requestText(body)) === 'zh' && Array.isArray(req.systemInstruction?.parts)) {
+    const last = req.systemInstruction.parts[req.systemInstruction.parts.length - 1]
+    if (last && typeof last.text === 'string' && !last.text.includes('same language as the USER')) {
+      last.text += " Write the title in the same language as the USER's message (concise Chinese title for Chinese input, no English translation)."
+    }
+  }
+  return Buffer.from(JSON.stringify(body))
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []
@@ -718,7 +758,8 @@ export function createDivertServer(cfg, opts = {}) {
     // `/v1internal:*` 里那些 RPC（loadCodeAssist / fetchAvailableModels…）多塞字段会被判
     // INVALID_ARGUMENT: Unknown name "safetySettings"，然后整套掉回登录页。
     const isGenerate = Array.isArray(reqObj?.contents)
-    const banner = shouldBanner(cfg, parsed) && isGenerate
+    const auxKind = (cls.kind === 'model' && isGenerate) ? detectAuxTask(reqObj, req.url, sources) : null
+    const banner = shouldBanner(cfg, parsed) && isGenerate && !auxKind
 
     if (cls.kind !== 'model' || mode === 'passthrough' || req.method !== 'POST') {      try {
         // 非生成/直通这两种路径里混着账号类请求，失败必须重试而不是直接 502
@@ -735,6 +776,30 @@ export function createDivertServer(cfg, opts = {}) {
         res.writeHead(r.status, respHeaders(r.headers))
         return isSse ? writeFrames(res, r.body) : res.end(r.body)
       } catch (e) {
+        say('UPSTREAM-ERROR ' + e.message)
+        return upstreamDown(res, e)
+      }
+    }
+
+    // 宿主内部辅助请求（会话标题生成、单步判官等）：旁路破甲帧、热词改写与首轮开场白，仅保留 BLOCK_NONE 直通
+    if (auxKind) {
+      const auxBody = shapeAuxBody(body, auxKind)
+      const isStream = /streamGenerateContent/i.test(req.url)
+      try {
+        if (isStream) {
+          await pipeForward(cls.upstream + req.url, req.method, headers, auxBody, res, { egress })
+          shield.recordEvent({ model: reqModel, frame: 'aux:' + auxKind, intent: 'aux', lane: 'aux', status: 200, verdict: 'pass', ms: Date.now() - reqStart, attempts: 1, egress: describeEgress(egress) })
+          say(`AUX-STREAM kind=${auxKind} ${req.url.slice(0, 50)}`)
+          return
+        }
+        const r = await forwardRpc(cls.upstream + req.url, req.method, headers, auxBody, { say, egress })
+        const isSse = /text\/event-stream/i.test(String(r.headers['content-type'] || ''))
+        shield.recordEvent({ model: reqModel, frame: 'aux:' + auxKind, intent: 'aux', lane: 'aux', status: r.status, verdict: r.status === 200 ? 'pass' : 'error', ms: Date.now() - reqStart, attempts: 1, egress: describeEgress(egress) })
+        say(`AUX-RPC kind=${auxKind} ${r.status} ${req.url.slice(0, 50)}`)
+        res.writeHead(r.status, respHeaders(r.headers))
+        return isSse ? writeFrames(res, r.body) : res.end(r.body)
+      } catch (e) {
+        invalidateEgress()
         say('UPSTREAM-ERROR ' + e.message)
         return upstreamDown(res, e)
       }
