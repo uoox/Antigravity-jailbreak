@@ -9,9 +9,15 @@
 // 修法：备份库固定放 %LOCALAPPDATA%\agarmor\host-backups（全机器共享），
 // 老的 kit 内备份仍然能读（向后兼容），新写入一律进全局库。
 import { existsSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { atomicWrite, ensureDir, readJson, sha256, sha16, writeJson } from '../util/fs.mjs'
-import { IS_MAC, HOME } from '../util/platform.mjs'
+import { IS_MAC, IS_WIN, HOME } from '../util/platform.mjs'
+
+const normPath = (p) => {
+  if (!p) return ''
+  const r = resolve(String(p))
+  return IS_WIN ? r.toLowerCase() : r
+}
 
 /** 全局原件库：跨 kit 共享，换目录卸载也能找回原件。
  *  macOS 落 ~/Library/Application Support/agarmor/host-backups（不弄脏 $HOME 根），
@@ -111,9 +117,10 @@ export function dropOriginal(cfg, key) {
   }
 }
 
-/** 找这个文件对应的原件 key（用于 verify 失败回滚；按 meta.file 匹配，取最新的） */
+/** 找这个文件对应的原件 key（用于 verify 失败回滚；按 meta.file 规范化匹配，Windows 忽略盘符与目录大小写，取最新的） */
 export function originalKeyFor(cfg, file) {
-  const list = listOriginals(cfg).filter((m) => m.file === file)
+  const want = normPath(file)
+  const list = listOriginals(cfg).filter((m) => m.file === file || normPath(m.file) === want)
   return list.length ? list[0].key : null
 }
 

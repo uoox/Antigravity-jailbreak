@@ -21,7 +21,7 @@ import { verifyBinary } from '../host/verify.mjs'
 import { OWN_MARKER_DEFAULT, loadProfile } from '../host/profile.mjs'
 import { saveOriginal, restoreOriginal, refreshStaleOriginal, getOriginal, originalKeyFor } from '../state/backups.mjs'
 import { listProfiles, profilePath } from '../util/paths.mjs'
-import { HOME, IS_MAC, adhocSignFile } from '../util/platform.mjs'
+import { HOME, IS_MAC, IS_WIN, adhocSignFile } from '../util/platform.mjs'
 
 export const MIN_CLI_BYTES = 50 * 1024 * 1024
 export const CLI_ENV_BEGIN = '# >>> agarmor agy-cli >>>'
@@ -29,7 +29,7 @@ export const CLI_ENV_END = '# <<< agarmor agy-cli <<<'
 const ANCHOR = '**Core Safety Principles:**'
 
 /** 发现真正要打补丁的 CLI 二进制：
- *  1) 优先认 agy.real（wrapper + .real 结构）；
+ *  1) 优先认 agy.real(.exe)（wrapper + .real 结构）；
  *  2) 若同目录不存在 agy.real，则直接识别 ~/.local/bin/agy、~/.gemini/bin/agy 及 PATH 中体积 >= 50MB 的原生二进制；
  *  wrapper 小脚本与 .old 备份均会被 MIN_CLI_BYTES 自然过滤。 */
 export function cliTargets({ home = HOME, pathEnv = process.env.PATH } = {}) {
@@ -38,6 +38,7 @@ export function cliTargets({ home = HOME, pathEnv = process.env.PATH } = {}) {
     join(home, '.gemini', 'bin'),
     ...String(pathEnv || '').split(delimiter).filter(Boolean),
   ]
+  const names = IS_WIN ? ['agy.real.exe', 'agy.real', 'agy.exe', 'agy'] : ['agy.real', 'agy']
   const out = []
   const seen = new Set()
   const isRealBin = (p) => {
@@ -48,11 +49,15 @@ export function cliTargets({ home = HOME, pathEnv = process.env.PATH } = {}) {
     } catch { return false }
   }
   for (const dir of dirs) {
-    const realPath = join(dir, 'agy.real')
-    const binPath = join(dir, 'agy')
-    const pick = isRealBin(realPath) ? realPath : (isRealBin(binPath) ? binPath : null)
-    if (!pick || seen.has(pick)) continue
-    seen.add(pick)
+    let pick = null
+    for (const n of names) {
+      const cand = join(dir, n)
+      if (isRealBin(cand)) { pick = cand; break }
+    }
+    if (!pick) continue
+    const key = IS_WIN ? pick.toLowerCase() : pick
+    if (seen.has(key)) continue
+    seen.add(key)
     out.push(pick)
   }
   return out
@@ -85,7 +90,8 @@ export function rcFiles() {
   const all = ['.zshrc', '.zprofile', '.bashrc', '.bash_profile'].map((f) => join(HOME, f))
   const exist = all.filter((p) => existsSync(p))
   if (exist.length) return exist
-  return [join(HOME, '.zshrc')]
+  // Windows 默认没有 zsh，不凭空造一个不存在的 ~/.zshrc 导致 status 误报 env-missing
+  return IS_WIN ? [] : [join(HOME, '.zshrc')]
 }
 
 export function envBlock(port) {

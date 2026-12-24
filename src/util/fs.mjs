@@ -11,6 +11,9 @@ export const sha16 = (buf) => sha256(buf).slice(0, 16)
 
 export function ensureDir(p) { mkdirSync(p, { recursive: true }); return p }
 
+let tmpSeq = 0
+const tmpPathFor = (p) => join(dirname(p), `.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`)
+
 function resolveTarget(p) {
   try {
     if (existsSync(p) && lstatSync(p).isSymbolicLink()) return realpathSync(p)
@@ -27,7 +30,7 @@ export function atomicWrite(p, data) {
   const dst = resolveTarget(p)
   ensureDir(dirname(dst))
   const mode = existingMode(dst)
-  const tmp = join(dirname(dst), `.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`)
+  const tmp = tmpPathFor(dst)
   writeFileSync(tmp, data)
   if (mode !== null) { try { chmodSync(tmp, mode) } catch {} }
   try { renameSync(tmp, dst) } catch (e) { try { rmSync(tmp, { force: true }) } catch {} ; throw e }
@@ -46,7 +49,7 @@ export function copyAtomic(src, dst) {
   const target = resolveTarget(dst)
   ensureDir(dirname(target))
   const mode = existingMode(target) ?? existingMode(src)
-  const tmp = join(dirname(target), `.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`)
+  const tmp = tmpPathFor(target)
   try {
     copyFileSync(src, tmp)
     if (mode !== null) { try { chmodSync(tmp, mode) } catch {} }
