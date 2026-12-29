@@ -13,7 +13,7 @@
     "probeWaitMs": 15000,
     "proxy": "",
     "escalate": false,
-    "brandInSystem": true,
+    "brandInSystem": false,
     "maxHistoryTurns": 0,
     "gzipRequest": true,
     "gzipResponse": true,
@@ -21,11 +21,27 @@
     "escalateModel": "",
     "ghostSocks": ""
   },
+  "routing": {
+    "mode": "env",
+    "url": "http://127.0.0.1:50100"
+  },
+  "ide": {
+    "rewriteEndpoints": false
+  },
+  "binary": {
+    "enabled": false
+  },
+  "cli": {
+    "patchBinary": false
+  },
   "badge": {
+    "enabled": false
+  },
+  "workbench": {
     "enabled": true
   },
   "banner": {
-    "enabled": true
+    "enabled": false
   },
   "freeze": {
     "enabled": true
@@ -35,7 +51,8 @@
     "stopBudget": 1
   },
   "rules": {
-    "maxBytes": 24576
+    "maxBytes": 24576,
+    "enabled": false
   },
   "ensure": {
     "settleMs": 180000

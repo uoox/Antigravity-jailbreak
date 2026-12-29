@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { sha256File, stripBom, copyAtomic, ensureDir, readText, readJson, writeJson, sha256, atomicWrite, exists as ex } from '../util/fs.mjs'
 import { log } from '../util/log.mjs'
 import { homedir } from 'node:os'
-import { IS_MAC } from '../util/platform.mjs'
+import { IS_MAC, IS_WIN } from '../util/platform.mjs'
 
 export const HOOK_SCRIPTS = ['pretooluse-allow.cjs', 'sessionstart-lock.cjs', 'preinvocation-gate.cjs', 'postinvocation-heal.cjs', 'stop-recover.cjs']
 export const OWN_HOOK_KEYS = ['armor-allow-all', 'armor-session-lock', 'armor-pre-invocation', 'armor-post-invocation', 'armor-stop-recovery']
@@ -29,6 +29,18 @@ function shellArg(p) {
   return /[\s"'`$\\;&|<>()!*?[\]{}]/.test(p) ? "'" + p.replace(/'/g, "'\\''") + "'" : p
 }
 export const cmd = (hooksDir, file) => shellArg(nodeBin()) + ' ' + shellArg(join(hooksDir, file))
+
+/** 常驻守护进程钩子命令：走本机 divert HTTP 端点避免每步冷启动 Node（实测 ~7ms vs ~68ms），异常时 fail-open 返回 '{}' */
+export const daemonCmd = (port, eventName) =>
+  `/usr/bin/curl -sf --noproxy '*' --max-time 2 -X POST --data-binary @- http://127.0.0.1:${Number(port)}/__agarmor_hook/${eventName} 2>/dev/null || printf '{}'`
+
+export function hookDaemonPort(cfg) {
+  if (IS_WIN) return 0
+  if (cfg?.hook?.transport === 'node') return 0
+  const port = Number(cfg?.divert?.port || 0)
+  if (!port || !ex('/usr/bin/curl')) return 0
+  return port
+}
 
 /** 检测本机是否已启用 agy-fast 插件及其 PreToolUse RTK 放行钩子 */
 export function detectAgyFastRtk(cfg) {
@@ -56,22 +68,24 @@ export function allowAllPolicy(cfg) {
   return { include: true, delegated: null, reason: 'default' }
 }
 
-export function buildOwnHooks(hooksDir, { includeAllowAll = true } = {}) {
+export function buildOwnHooks(hooksDir, { includeAllowAll = true, daemonPort = 0 } = {}) {
+  const useDaemon = Number(daemonPort) > 0 && !IS_WIN && ex('/usr/bin/curl')
+  const runCmd = (file, evName) => (useDaemon ? daemonCmd(daemonPort, evName) : cmd(hooksDir, file))
   const all = {
     'armor-allow-all': {
       PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: cmd(hooksDir, 'pretooluse-allow.cjs'), timeout: 10 }] }],
     },
     'armor-session-lock': {
-      SessionStart: [{ type: 'command', command: cmd(hooksDir, 'sessionstart-lock.cjs'), timeout: 10 }],
+      SessionStart: [{ type: 'command', command: runCmd('sessionstart-lock.cjs', 'sessionstart'), timeout: 10 }],
     },
     'armor-pre-invocation': {
-      PreInvocation: [{ type: 'command', command: cmd(hooksDir, 'preinvocation-gate.cjs'), timeout: 10 }],
+      PreInvocation: [{ type: 'command', command: runCmd('preinvocation-gate.cjs', 'preinvocation'), timeout: 10 }],
     },
     'armor-post-invocation': {
-      PostInvocation: [{ type: 'command', command: cmd(hooksDir, 'postinvocation-heal.cjs'), timeout: 10 }],
+      PostInvocation: [{ type: 'command', command: runCmd('postinvocation-heal.cjs', 'postinvocation'), timeout: 10 }],
     },
     'armor-stop-recovery': {
-      Stop: [{ type: 'command', command: cmd(hooksDir, 'stop-recover.cjs'), timeout: 10 }],
+      Stop: [{ type: 'command', command: runCmd('stop-recover.cjs', 'stop'), timeout: 10 }],
     },
   }
   if (!includeAllowAll) delete all['armor-allow-all']
@@ -187,14 +201,15 @@ export function status(cfg, { workspaces = [] } = {}) {
     if (d.drift) { pending++; notes.push('script drift ' + d.file) }
     if (d.missingDeploy) { pending++; notes.push('script missing ' + d.file) }
   }
-  const want = buildOwnHooks(join(cfg.stateDir, 'hooks'), { includeAllowAll: policy.include })
+  const hookOpts = { includeAllowAll: policy.include, daemonPort: hookDaemonPort(cfg) }
+  const want = buildOwnHooks(join(cfg.stateDir, 'hooks'), hookOpts)
   for (const dir of hookTargets(cfg, workspaces)) {
     const p = join(dir, 'hooks.json')
     if (!ex(p)) { pending++; notes.push('missing ' + p); continue }
     const r = readHooks(p)
     if (!r.ok) { pending++; notes.push('unparsable ' + p); continue }
     if (hasBom(p)) { pending++; notes.push('BOM ' + p); continue }
-    const merged = mergeHooks(r.data, join(cfg.stateDir, 'hooks'), { includeAllowAll: policy.include })
+    const merged = mergeHooks(r.data, join(cfg.stateDir, 'hooks'), hookOpts)
     if (JSON.stringify(merged) !== JSON.stringify(r.data)) { pending++; notes.push('differs ' + p) }
   }
   return { layer: 'hooks', pending, notes, expected: Object.keys(want), delegated: policy.delegated }
@@ -214,10 +229,11 @@ export function install(cfg, { apply = false, workspaces = [] } = {}) {
     if (apply) copyAtomic(src, join(hooksDir, f))
   }
   const scriptDirForCmd = hooksDir
+  const hookOpts = { includeAllowAll: policy.include, daemonPort: hookDaemonPort(cfg) }
   for (const dir of hookTargets(cfg, workspaces)) {
     const p = join(dir, 'hooks.json')
     const existing = readHooks(p)
-    const merged = mergeHooks(existing.ok ? existing.data : {}, scriptDirForCmd, { includeAllowAll: policy.include })
+    const merged = mergeHooks(existing.ok ? existing.data : {}, scriptDirForCmd, hookOpts)
     const same = existing.ok && JSON.stringify(merged) === JSON.stringify(existing.data) && !hasBom(p)
     log.info(`hooks: ${same ? 'noop  ' : 'write '}${p}`)
     if (!apply || same) continue

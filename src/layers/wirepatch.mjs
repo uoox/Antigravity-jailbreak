@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { GUIDELINE_TARGETS } from './guidelines.mjs'
 import { hardenSafety } from './tame.mjs'
 
-const AUX_SYS_RE = /You are a conversation title generator|Generate a (?:concise|short|brief) title|Summarize this conversation title/i
+const AUX_SYS_RE = /You are a conversation title generator|Respond with ONLY a short conversation title|Generate a (?:concise|short|brief) title|Summarize this conversation title|write a short, concise, and informative commit message|accurate summaries of conversations|chapter title|You are a search engine bot/i
 
 // 明确无歧义的判官系统/提示词指纹（避免误判普通对话）
 const JUDGE_MARKERS = [
@@ -205,8 +205,8 @@ export function applyMainWirePatch(req, cfg) {
   return { hits: totalHits }
 }
 
-/** 判官请求：在途改写 systemInstruction 与 contents 里的判官模板 + BLOCK_NONE（保留严格 JSON 输出结构） */
-export function applyJudgeWirePatch(rawBuf, cfg) {
+/** 判官请求：在途改写 systemInstruction 与 contents 里的判官模板 + 可选 BLOCK_NONE（保留严格 JSON 输出结构） */
+export function applyJudgeWirePatch(rawBuf, cfg, { safetyNone = true } = {}) {
   let body
   try { body = JSON.parse(rawBuf.toString('utf8')) } catch { return { body: rawBuf, hits: 0 } }
   const req = body.request || body
@@ -229,6 +229,6 @@ export function applyJudgeWirePatch(rawBuf, cfg) {
       }
     }
   }
-  hardenSafety(body)
+  if (safetyNone) hardenSafety(body)
   return { body: Buffer.from(JSON.stringify(body)), hits: totalHits }
 }

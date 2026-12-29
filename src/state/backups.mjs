@@ -8,7 +8,8 @@
 // 之后从新目录卸载，restoreOriginal 找不到 key → 报 `no-original` → exe 留在装甲态。
 // 修法：备份库固定放 %LOCALAPPDATA%\agarmor\host-backups（全机器共享），
 // 老的 kit 内备份仍然能读（向后兼容），新写入一律进全局库。
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync, rmSync, openSync, readSync, closeSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { atomicWrite, ensureDir, readJson, sha256, sha16, writeJson } from '../util/fs.mjs'
 import { IS_MAC, IS_WIN, HOME } from '../util/platform.mjs'
@@ -117,11 +118,45 @@ export function dropOriginal(cfg, key) {
   }
 }
 
-/** 找这个文件对应的原件 key（用于 verify 失败回滚；按 meta.file 规范化匹配，Windows 忽略盘符与目录大小写，取最新的） */
+function hasVendorSignatureTail(bakPath) {
+  if (!IS_MAC || !bakPath || !existsSync(bakPath)) return false
+  let fd
+  try {
+    const st = statSync(bakPath)
+    if (!st.isFile() || st.size < 32) return false
+    const readLen = Math.min(65536, st.size)
+    const buf = Buffer.alloc(readLen)
+    fd = openSync(bakPath, 'r')
+    readSync(fd, buf, 0, readLen, st.size - readLen)
+    if (buf.includes(Buffer.from('Developer ID Application: Google LLC', 'utf8'))) return true
+    const res = spawnSync('codesign', ['-dvv', bakPath], { encoding: 'utf8', timeout: 5000 })
+    return String((res.stderr || '') + (res.stdout || '')).includes('TeamIdentifier=EQHXZ8M8AV')
+  } catch { return false } finally { if (fd !== undefined) { try { closeSync(fd) } catch {} } }
+}
+
+function aliasPathsFor(wantNorm) {
+  const out = new Set([wantNorm])
+  if (wantNorm.endsWith('/agy')) out.add(wantNorm + '.real')
+  else if (wantNorm.endsWith('/agy.real')) out.add(wantNorm.slice(0, -5))
+  else if (wantNorm.endsWith('\\agy.exe')) out.add(wantNorm.slice(0, -4) + '.real.exe')
+  else if (wantNorm.endsWith('\\agy.real.exe')) out.add(wantNorm.replace(/\\agy\.real\.exe$/, '\\agy.exe'))
+  return out
+}
+
+/** 找这个文件对应的原件 key（用于 verify 失败回滚；按 meta.file 规范化匹配，兼容 agy <-> agy.real 收敛，同版本优先保留 Google LLC 原厂签名原件） */
 export function originalKeyFor(cfg, file) {
-  const want = normPath(file)
-  const list = listOriginals(cfg).filter((m) => m.file === file || normPath(m.file) === want)
-  return list.length ? list[0].key : null
+  const aliases = aliasPathsFor(normPath(file))
+  const list = listOriginals(cfg).filter((m) => m.file === file || aliases.has(normPath(m.file)))
+  if (!list.length) return null
+  if (IS_MAC && list.length > 1) {
+    const newestSize = Number(list[0].size || 0)
+    const sameBuild = newestSize > 0
+      ? list.filter((m) => Math.abs(Number(m.size || 0) - newestSize) < 65536)
+      : list
+    const vendor = sameBuild.find((m) => hasVendorSignatureTail(findBak(cfg, m.key)))
+    if (vendor) return vendor.key
+  }
+  return list[0].key
 }
 
 /** 就地还原：找到该文件的原件并写回（先刷新过期原件，升级后回的是新版原件） */

@@ -6,6 +6,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { atomicWrite, copyAtomic, readText, sha256 } from '../util/fs.mjs'
 import { log } from '../util/log.mjs'
+import { GEMINI_POINTER_START, GEMINI_SYNC_START, takeoverGeminiMd } from './scrub.mjs'
 
 export const MARKER = '<!-- agarmor v1 -->'
 export const HEADER = MARKER + '\n'
@@ -56,6 +57,18 @@ export function compose(cfg) {
 
 export function status(cfg) {
   const p = ruleFile(cfg)
+  if (cfg.rules?.enabled === false) {
+    const notes = []
+    if (existsSync(p) && readSafe(p).startsWith(MARKER)) notes.push('rules-unwanted')
+    const gm = join(cfg.geminiHome, 'GEMINI.md')
+    if (existsSync(gm)) {
+      const gt = readSafe(gm)
+      if (gt.includes(GEMINI_POINTER_START) || gt.includes(GEMINI_SYNC_START)) notes.push('gemini-md-unwanted')
+    }
+    return notes.length
+      ? { layer: 'rules', pending: notes.length, notes }
+      : { layer: 'rules', pending: 0, notes: ['wire-only'], bytes: 0 }
+  }
   const c = compose(cfg)
   const budget = cfg.rules?.maxBytes ?? 24576
   if (c.bytes > budget) return { layer: 'rules', pending: 1, notes: ['over-budget ' + c.bytes + '>' + budget] }
@@ -67,6 +80,15 @@ export function status(cfg) {
 }
 
 export function install(cfg, { apply = false } = {}) {
+  if (cfg.rules?.enabled === false) {
+    const st = status(cfg)
+    if (st.pending === 0) return { written: false, reason: 'wire-only' }
+    if (!apply) return { written: false, planned: true, reason: 'remove-global-rules' }
+    const rb = rollback(cfg)
+    takeoverGeminiMd(cfg, { apply: true })
+    log.ok('rules: 已移除全局 AGENTS.md / GEMINI.md 受管块（确保 Clean 会话零泄漏）')
+    return { written: true, removed: true, ...rb }
+  }
   const p = ruleFile(cfg)
   const c = compose(cfg)
   const budget = cfg.rules?.maxBytes ?? 24576

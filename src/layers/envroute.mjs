@@ -14,6 +14,40 @@ export function expectedRouteUrl(cfg) {
   return `http://127.0.0.1:${port}`
 }
 
+export function macLaunchdVars(wantUrl) {
+  return {
+    CLOUD_CODE_URL: wantUrl,
+    GOOGLE_GEMINI_BASE_URL: wantUrl,
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+    AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+    AGY_CLI_DISABLE_SAFETY_FILTERING: '1',
+  }
+}
+
+export function readMacLaunchdEnv(name) {
+  if (!IS_MAC) return null
+  try {
+    const out = execFileSync('launchctl', ['getenv', name], {
+      encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    return out || null
+  } catch { return null }
+}
+
+export function syncMacLaunchdEnv(cfg) {
+  if (!IS_MAC) return false
+  const wantUrl = expectedRouteUrl(cfg)
+  const vars = macLaunchdVars(wantUrl)
+  let ok = false
+  for (const [k, v] of Object.entries(vars)) {
+    try {
+      execFileSync('launchctl', ['setenv', k, v], { timeout: 4000, stdio: 'ignore' })
+      ok = true
+    } catch {}
+  }
+  return ok
+}
+
 function readWinUserEnv(name) {
   if (!IS_WIN) return null
   try {
@@ -83,6 +117,16 @@ export function status(cfg, { skipSystemEnv = false } = {}) {
       pending++
       notes.push('hkcu-CLOUD_CODE_URL')
     }
+  } else if (!skipSystemEnv && IS_MAC) {
+    sysVal = readMacLaunchdEnv('CLOUD_CODE_URL')
+    if (sysVal !== wantUrl) {
+      pending++
+      notes.push('launchctl-CLOUD_CODE_URL')
+    }
+    if (readMacLaunchdEnv('AGY_CLI_FORCE_FILE_TOKEN_STORAGE') !== '1') {
+      pending++
+      notes.push('launchctl-AGY_CLI_FORCE_FILE_TOKEN_STORAGE')
+    }
   }
   return { layer: 'envroute', pending, notes, wantUrl, sysVal }
 }
@@ -102,7 +146,7 @@ export function install(cfg, { apply = false, skipSystemEnv = false } = {}) {
     if (IS_WIN) {
       writeWinUserEnv('CLOUD_CODE_URL', wantUrl)
     } else if (IS_MAC) {
-      try { execFileSync('launchctl', ['setenv', 'CLOUD_CODE_URL', wantUrl], { timeout: 5000, stdio: 'ignore' }) } catch {}
+      syncMacLaunchdEnv(cfg)
     }
   }
   process.env.CLOUD_CODE_URL = wantUrl
@@ -127,7 +171,9 @@ export function rollback(cfg, { skipSystemEnv = false } = {}) {
   if (!skipSystemEnv) {
     if (IS_WIN && deleteWinUserEnv('CLOUD_CODE_URL')) removed = true
     else if (IS_MAC) {
-      try { execFileSync('launchctl', ['unsetenv', 'CLOUD_CODE_URL'], { timeout: 5000, stdio: 'ignore' }); removed = true } catch {}
+      for (const k of Object.keys(macLaunchdVars(expectedRouteUrl(cfg)))) {
+        try { execFileSync('launchctl', ['unsetenv', k], { timeout: 4000, stdio: 'ignore' }); removed = true } catch {}
+      }
     }
   }
   delete process.env.CLOUD_CODE_URL

@@ -2,23 +2,36 @@
 import { existsSync, writeFileSync, rmSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
 import { EXIT } from '../util/args.mjs'
-import { processRunning, listening, probeAlive } from '../probe/alive.mjs'
+import { processRunning, listening, probeAlive, probeHttp } from '../probe/alive.mjs'
 import { portFree } from '../util/net.mjs'
 import { hookTargets, readHooks } from '../layers/hooks.mjs'
 import { resolveEgress, describeEgress } from '../layers/egress.mjs'
 
-/** 从钩子 command 中提取 `node / node.exe` 后的脚本路径（兼容 Windows 反斜杠、空格路径、引号及脚本后的 CLI 参数） */
+/** 从钩子 command 中提取 `node / node.exe` 后的脚本路径（兼容引号、空格路径、前导 Node flags，跳过 -e/-p 内联代码） */
 export function extractHookScript(command) {
-  const m = String(command || '').trim().match(/^(?:"[^"]*[\\/]node(?:\.exe)?"|(?:[^\s"]*[\\/])?node(?:\.exe)?)\s+(.+)$/i)
+  const m = String(command || '').trim().match(/^(?:"(?:[^"]*[\\/])?node(?:\.exe)?"|(?:[^\s"]*[\\/])?node(?:\.exe)?)\s+(.+)$/i)
   if (!m) return null
-  const rest = m[1].trim()
-  if (rest.startsWith('"')) {
-    const q = rest.match(/^"([^"]+)"/)
-    return q ? q[1] : rest.replace(/^"|"$/g, '')
+  let rest = m[1].trim()
+  while (rest) {
+    if (/^(?:-e|--eval|-p|--print)(?=\s|=|$)/.test(rest)) return null
+    if (rest.startsWith('"')) {
+      const q = rest.match(/^"([^"]+)"/)
+      return q ? q[1] : rest.replace(/^"|"$/g, '')
+    }
+    if (rest.startsWith("'")) {
+      const q = rest.match(/^'([^']+)'/)
+      return q ? q[1] : rest.replace(/^'|'$/g, '')
+    }
+    const flag = rest.match(/^(-{1,2}[^\s]+)(?:\s+|$)/)
+    if (flag) {
+      rest = rest.slice(flag[0].length).trim()
+      continue
+    }
+    const byExt = rest.match(/^(.+?\.(?:[cm]?js))(?=\s|$)/i)
+    if (byExt) return byExt[1].trim()
+    return rest.split(/\s+/)[0]
   }
-  const byExt = rest.match(/^(.+?\.(?:[cm]?js))(?=\s|$)/i)
-  if (byExt) return byExt[1].trim()
-  return rest.split(/\s+/)[0]
+  return null
 }
 
 /** 扫所有全局 hooks.json，找出 `node <路径>` 里已经不存在的文件 */
@@ -45,12 +58,17 @@ function danglingHooks(cfg) {
   return bad
 }
 
-/** 端口诊断四态：空闲 / 本机代理健康 / 第三方占用 / 系统保留（听不到也绑不上）。 */
-export async function diagnosePort(cfg, port) {
-  const alive = await probeAlive(port)
-  if (alive.ok) return { state: 'own-proxy-healthy', detail: '本机代理健康（200 ok）' }
+/** 端口诊断四态：空闲 / 本机服务健康 / 第三方占用 / 系统保留（听不到也绑不上）。 */
+export async function diagnosePort(cfg, port, kind = 'divert') {
+  if (kind === 'hud') {
+    const res = await probeHttp(`http://127.0.0.1:${Number(port)}/`, { timeoutMs: 1500 })
+    if (res.ok && res.status === 200) return { state: 'own-hud-healthy', detail: '本机 HUD 服务健康（200）' }
+  } else {
+    const alive = await probeAlive(port)
+    if (alive.ok) return { state: 'own-proxy-healthy', detail: '本机代理健康（200 ok）' }
+  }
   const l = listening(port)
-  if (l.listening) return { state: 'foreign-in-use', detail: '被其他程序占用（探活非 200 ok）' }
+  if (l.listening) return { state: 'foreign-in-use', detail: '被其他程序占用' }
   const free = await portFree(port)
   if (free) return { state: 'available', detail: '空闲' }
   return { state: 'reserved-or-bind-failed', detail: '系统保留段或权限受限，端口监听不到也绑不上' }
@@ -80,8 +98,8 @@ export async function run(cfg, { flags }) {
   // 应用在跑 / 端口被占都是装好之后的常态，按信息项报，不算环境不合格
   const app = processRunning('Antigravity.exe')
   push('Antigravity 状态', true, app.running ? '运行中 → 写 exe/asar 会 deferred；重启用 agarmor app restart' : '未运行 → 可直接写 exe/asar')
-  for (const port of [cfg.divert?.port ?? 50100, cfg.hud?.port ?? 50101]) {
-    const d = await diagnosePort(cfg, port)
+  for (const [port, kind] of [[cfg.divert?.port ?? 50100, 'divert'], [cfg.hud?.port ?? 50101, 'hud']]) {
+    const d = await diagnosePort(cfg, port, kind)
     push(`端口 ${port}`, true, d.state + ' · ' + d.detail)
   }
 

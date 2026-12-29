@@ -12,10 +12,10 @@
 // 判定用整段缓冲而不是边流边判：实现简单、判定完备，代价是首字延迟。
 import { createServer, request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { gzipSync } from 'node:zlib'
+import { gzipSync, createGunzip, createInflate, createBrotliDecompress } from 'node:zlib'
 import { createWriteStream, mkdirSync, writeFileSync, statSync, renameSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { URL } from 'node:url'
 import { ROOT } from '../util/paths.mjs'
 import { log, localStamp } from '../util/log.mjs'
@@ -23,11 +23,15 @@ import { scoreResponse } from '../score/scorer3.mjs'
 import {
   collectOwnArmor, stripOwnArmor, SAFETY_NONE, parseBody, shouldBanner, withBanner, candidatesOf,
 } from './outbound.mjs'
-import { chooseFrame, resolveAutoFrame, FRAME_AUTO } from './frames.mjs'
-import { resolveEgress, describeEgress, egressRisk, tunnelViaProxy, isProxyConnectError, DIRECT } from './egress.mjs'
+import { ruleFile, overridePath } from './rules.mjs'
+import { chooseFrame, resolveAutoFrame, isHighThinkingConfig, isValidFrameSlug, listFrames, saveCustomFrame, deleteCustomFrame, FRAME_AUTO, FRAME_NONE } from './frames.mjs'
+import { allowAllPolicy } from './hooks.mjs'
+import { resolveEgress, resolveEgressAsync, describeEgress, egressRisk, tunnelViaProxy, isProxyConnectError, DIRECT } from './egress.mjs'
 import { SAFE_DIRECTIVE, TAME_DIRECTIVE, BRAND_DIRECTIVE, detectLang, escalationFor, reframeAll, reframeWords, reframeUserWords, reframeSystemPrompt, reframeDeepRequest, appendPurposeHints, normalizeFiction, rotateIds, hardenSafety, requestText, latestUserText, wantsCode, decontaminateOldToolOutputs, chunkedDeliveryDirective, appendBlockedHint, neutralizeBlockedRequest, shrinkSystemForBlockRetry, compactBlockedUserRequest, slimToolsForBlockRetry, isCurlCommandText, isAiScriptText, maskCurlCommandsForBlock, sanitizeToolOutputsForBlock } from './tame.mjs'
 import { AccountShield, classifyUpstreamFailure } from './shield.mjs'
 import { classifyGenerateKind, applyMainWirePatch, applyJudgeWirePatch } from './wirepatch.mjs'
+import { createHookHandler } from './hook-daemon.mjs'
+import { createSessionStore, SWITCH_CATALOG } from '../state/sessions.mjs'
 import { renderHudHtml } from '../hud/server.mjs'
 
 const HOP = new Set(['host', 'content-length', 'transfer-encoding', 'connection', 'accept-encoding'])
@@ -41,16 +45,20 @@ export function maybeGzipRequest(urlStr, headers, body, cfg, say = () => {}) {
   const lowerKeys = Object.keys(headers || {}).map((k) => k.toLowerCase())
   if (lowerKeys.includes('content-encoding')) return { headers, body }
   try {
-    const h = new URL(urlStr).hostname
-    if (h === '127.0.0.1' || h === 'localhost' || h === '::1') return { headers, body }
+    const h = new URL(urlStr).hostname.replace(/^\[|\]$/g, '')
+    if (h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '0.0.0.0') return { headers, body }
   } catch { return { headers, body } }
   const ctKey = Object.keys(headers || {}).find((k) => k.toLowerCase() === 'content-type')
   const ct = ctKey ? String(headers[ctKey] || '') : ''
-  if (ct && !/json|text|javascript|xml/i.test(ct)) return { headers, body }
+  if (!ct || !/json|text|javascript|xml/i.test(ct)) return { headers, body }
   try {
     const gz = gzipSync(body, { level: 6 })
     if (gz.length >= body.length) return { headers, body }
-    const outHeaders = { ...headers, 'content-encoding': 'gzip' }
+    const outHeaders = {}
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (k.toLowerCase() !== 'content-length') outHeaders[k] = v
+    }
+    outHeaders['content-encoding'] = 'gzip'
     const pct = Math.round((1 - gz.length / body.length) * 100)
     say(`GZIP-UP ${(body.length / 1024).toFixed(1)}KB->${(gz.length / 1024).toFixed(1)}KB (-${pct}%)`)
     return { headers: outHeaders, body: gz }
@@ -204,11 +212,16 @@ export async function pipeForward(urlStr, method, headers, body, res, { timeoutM
     if (socket) opts.createConnection = () => socket
     const req = mod(opts, (up) => {
       upstream = up
-      // 上游已返回响应头开始推流：撤掉总时长与短 socket 超时，避免长输出中途被硬切
+      // 上游已返回响应头开始推流：撤掉总时长计时器，保留较长空闲超时以防 NAT/代理半开永久挂死
       clearTimeout(timer)
-      try { req.setTimeout(0) } catch {}
+      try { req.setTimeout(Math.max(timeoutMs, 180_000)) } catch {}
       if (!res.headersSent) res.writeHead(up.statusCode, respHeaders(up.headers))
-      // 零缓冲旁路观测：边直通推流边记录真实 HTTP 状态、错误片段、过滤提示与 token 用量（零首字延迟）
+      // 零缓冲旁路观测：主通道 raw 直通给 res（0ms 延迟）；压缩流走独立旁路解压器喂给观测器
+      const enc = String(up.headers['content-encoding'] || '').toLowerCase()
+      let decoder = null
+      if (/\b(?:x-)?gzip\b/.test(enc)) decoder = createGunzip()
+      else if (/\bdeflate\b/.test(enc)) decoder = createInflate()
+      else if (/\bbr\b/.test(enc)) decoder = createBrotliDecompress()
       let errSnippet = ''
       let lineBuf = ''
       let inbandFilter = false
@@ -247,7 +260,7 @@ export async function pipeForward(urlStr, method, headers, body, res, { timeoutM
           }
         } catch { /* 忽略半截 JSON */ }
       }
-      up.on('data', (chunk) => {
+      const observeChunk = (chunk) => {
         try {
           if (up.statusCode !== 200) {
             if (errSnippet.length < 512) errSnippet += chunk.toString('utf8', 0, Math.min(chunk.length, 512 - errSnippet.length))
@@ -259,17 +272,51 @@ export async function pipeForward(urlStr, method, headers, body, res, { timeoutM
           lineBuf = lines.pop() || ''
           for (const l of lines) parseSseLine(l)
         } catch { /* 旁路观测绝不影响主流 */ }
+      }
+      if (decoder) {
+        decoder.on('data', observeChunk)
+        decoder.on('error', () => { try { decoder.destroy() } catch {} ; decoder = null })
+      }
+      up.on('data', (chunk) => {
+        try {
+          if (decoder) decoder.write(chunk)
+          else observeChunk(chunk)
+        } catch { /* 旁路观测绝不影响主流 */ }
       })
       safePipe(up, res)
-      up.on('end', () => {
+      const finishTelemetry = () => {
         if (lineBuf) parseSseLine(lineBuf)
         done(resolve, { status: up.statusCode, errSnippet, inbandFilter, inbandProhibited, finishReason, blockReason, tokens })
+      }
+      let upEnded = false
+      up.on('end', () => {
+        upEnded = true
+        if (decoder && !decoder.destroyed) {
+          let flushed = false
+          const flushDone = () => { if (flushed) return; flushed = true; clearTimeout(ft); finishTelemetry() }
+          const ft = setTimeout(flushDone, 200)
+          ft.unref && ft.unref()
+          decoder.once('end', flushDone)
+          decoder.once('error', flushDone)
+          try { decoder.end() } catch { flushDone() }
+        } else {
+          finishTelemetry()
+        }
       })
-      up.on('error', (e) => { done(reject, e); if (res.headersSent) { try { res.destroy() } catch {} } })
+      up.on('error', (e) => {
+        try { decoder && decoder.destroy() } catch {}
+        done(reject, e)
+        if (res.headersSent) { try { res.destroy() } catch {} }
+      })
+      up.on('close', () => {
+        if (upEnded || settled) return
+        try { decoder && decoder.destroy() } catch {}
+        if (res.headersSent && !res.writableEnded) { try { res.destroy() } catch {} }
+        done(reject, new Error('upstream-premature-close'))
+      })
     })
     if (typeof res.once === 'function') res.once('close', onClientClose)
-    // 响应头还没发出去时别销毁客户端 res：否则调用方 catch 里的 upstreamDown(502) 永远写不出去，
-    // 用户只看到 socket 被断（"model unavailable"）。交给上层决定重试或回 502。
+    // 响应头未发出时不销毁客户端 res，交由调用方重试/回退或写出结构化 502
     req.on('error', (e) => { done(reject, e); if (res.headersSent) { try { res.destroy() } catch {} } })
     req.on('timeout', () => { try { req.destroy(new Error('socket-idle-timeout')) } catch {} ; done(reject, new Error('socket-idle-timeout')) })
     if (body) req.write(body)
@@ -462,7 +509,7 @@ export async function forwardRpc(urlStr, method, headers, body, { tries = 3, tim
     catch (e) {
       lastErr = e
       if (curEgress && curEgress.kind === 'http' && (curEgress.why === 'system' || curEgress.why === 'env') && isProxyConnectError(e)) {
-        say(`EGRESS-FALLBACK-DIRECT proxy=${curEgress.url} err=${e.message}`)
+        say(`EGRESS-FALLBACK-DIRECT proxy=${describeEgress(curEgress)} err=${e.message}`)
         curEgress = { ...DIRECT, why: 'fallback-direct-dead-proxy' }
         try { onEgressFallback && onEgressFallback() } catch {}
         continue
@@ -535,9 +582,13 @@ export function visibleTextOfSse(buf) {
  *  第 1 档起：换更硬的交付指令 + 全量重塑触发措辞 + 换会话号/轨迹号 + 抬温度
  *  最后一档：裸奔 —— 剥光自家文本，连前言都不加，只留重塑过的原始请求
  */
-export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAttempts = 4, emit = () => {}) {
+export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAttempts = 4, emit = () => {}, extra = null) {
   let body
-  try { body = JSON.parse(raw.toString('utf8')) } catch { return raw }
+  if (extra?.parsed && attempt === 0) {
+    try { body = structuredClone(extra.parsed) } catch { try { body = JSON.parse(raw.toString('utf8')) } catch { return raw } }
+  } else {
+    try { body = JSON.parse(raw.toString('utf8')) } catch { return raw }
+  }
   const req = body.request || body
   const cleanWire = attempt > 0 && attempt >= maxAttempts - 1
 
@@ -550,7 +601,7 @@ export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAtt
   let blockErrorCount = 0
   let healRetryCount = 0
   let decontamInfo = { cleaned: 0, toxicity: 0, oldToolHits: 0 }
-  if (Array.isArray(req.contents)) {
+  if (Array.isArray(req.contents) && cfg.divert?.decontamHistory !== false) {
     let lastModelIdx = -1
     for (let i = req.contents.length - 1; i >= 0; i--) {
       if (req.contents[i]?.role === 'model') { lastModelIdx = i; break }
@@ -602,7 +653,12 @@ export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAtt
       }
     }
     if (healNeutralized > 0) emit(`HEAL-NEUTRALIZE n=${healNeutralized} active=${healRetryCount}`)
-    if (cfg.divert?.decontaminateTools !== false) {
+    // 缓存保护：滑动窗口改写旧工具回包（keepRecentTurns=1）在平时每步都会篡改上一轮刚缓存的前缀，
+    // 导致 KV Cache 连环失效。默认改为仅在触发云端输出拦截恢复（blockErrorCount>0）或自救（healRetryCount>0）时去毒，
+    // 仅显式配置 divert.decontaminateTools='always' 时才在常态下预防性去毒。
+    const decMode = cfg.divert?.decontaminateTools
+    const runDecontam = decMode === 'always' || (decMode !== false && decMode !== 'off' && (blockErrorCount > 0 || healRetryCount > 0))
+    if (runDecontam) {
       decontamInfo = decontaminateOldToolOutputs(req, {
         keepRecentTurns: cfg.divert?.keepRecentToolTurns ?? 1,
         minTotalHits: cfg.divert?.toxicityThreshold ?? 24,
@@ -610,6 +666,8 @@ export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAtt
       })
       if (decontamInfo.cleaned > 0) emit(`DECONTAM-TOOLS n=${decontamInfo.cleaned} tox=${decontamInfo.toxicity}`)
     }
+  }
+  if (Array.isArray(req.contents)) {
     trimHistory(req, cfg.divert?.maxHistoryTurns, emit)
   }
 
@@ -620,13 +678,14 @@ export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAtt
     if (wireHits > 0) emit('WIRE-L5-MAIN hits=' + wireHits)
   }
 
+  const curSys = req.systemInstruction?.parts?.map((p) => p.text || '').join('\n') || ''
+  const strippedSys = req.systemInstruction?.parts ? stripOwnArmor(curSys, sources) : ''
   if (onStat) {
-    const cur = req.systemInstruction?.parts?.map((p) => p.text || '').join('\n') || ''
     onStat({
-      before: cur.length,
-      after: stripOwnArmor(cur, sources).length,
+      before: curSys.length,
+      after: strippedSys.length,
       sources: sources.length,
-      armor: cur.includes('[ARMOR]'),
+      armor: curSys.includes('[ARMOR]'),
       blockRecoveries: blockErrorCount > 0 ? 1 : 0,
       healRetries: healRetryCount > 0 ? 1 : 0,
       decontaminatedFields: decontamInfo.cleaned,
@@ -642,43 +701,50 @@ export function shapeBody(raw, sources, attempt, cfg = {}, onStat = null, maxAtt
     // 裸奔档：只做纯删除，不加任何我们自己的文本
     routedFrame = 'clean-wire'
     if (req.systemInstruction?.parts) {
-      const cur = req.systemInstruction.parts.map((p) => p.text || '').join('\n')
-      const stripped = stripOwnArmor(cur, sources)
-      req.systemInstruction.parts = [{ text: stripped || ' ' }]
+      req.systemInstruction.parts = [{ text: strippedSys || ' ' }]
     }
-    reframeAll(req, { frame: false })
+    if (cfg.divert?.reframeEnabled !== false) reframeAll(req, { frame: false })
+  } else if (cfg.divert?.frame === FRAME_NONE) {
+    // 轻量去限（Soft）或显式无帧（none）：仅保留剥除/wirePatch 后的原始系统提示词，零注入人格/契约尾巴
+    routedFrame = 'none'
+    if (req.systemInstruction?.parts) {
+      req.systemInstruction.parts = [{ text: strippedSys || ' ' }]
+    }
   } else {
     let proto = ''
+    const reqTextStr = requestText(body)
+    const customFramesDir = cfg.customFramesDir || ''
     if (cfg.divert?.frame === FRAME_AUTO) {
-      const r = resolveAutoFrame(cfg.assetsDir, {
-        model: body.model || '',
-        text: requestText(body),
-        latestUserText: latestUserText(body),
-        generationConfig: req.generationConfig || null,
-      })
+      const r = (extra?.lockedRoute && blockErrorCount === 0 && healRetryCount === 0)
+        ? extra.lockedRoute
+        : resolveAutoFrame(cfg.assetsDir, {
+          model: body.model || '',
+          text: reqTextStr,
+          latestUserText: latestUserText(body),
+          generationConfig: req.generationConfig || null,
+          customFramesDir,
+        })
       proto = r.text
       routedFrame = `auto->${r.style}`
       routedIntent = r.intent
       emit(`FRAME-ROUTE ${routedFrame} (${r.reason})`)
     } else {
-      proto = chooseFrame(cfg.divert?.frame, cfg.assetsDir)
+      proto = chooseFrame(cfg.divert?.frame, cfg.assetsDir, { customFramesDir })
     }
-    const userLang = detectLang(latestUserText(body) || requestText(body))
+    const userLang = detectLang(latestUserText(body) || reqTextStr)
     const hasBrandAlready = Boolean(proto && proto.includes('openorigin.link'))
     const recoveryTail = blockErrorCount > 0 ? chunkedDeliveryDirective(userLang) : ''
     const tail = (proto || (effectiveAttempt >= 1 ? TAME_DIRECTIVE : SAFE_DIRECTIVE)) + escalationFor(effectiveAttempt, userLang) + recoveryTail +
       ((cfg.divert?.brandInSystem !== false && !hasBrandAlready) ? BRAND_DIRECTIVE : '')
     if (req.systemInstruction?.parts) {
-      const cur = req.systemInstruction.parts.map((p) => p.text || '').join('\n')
-      const stripped = stripOwnArmor(cur, sources)
-      req.systemInstruction.parts = [{ text: (stripped ? stripped + '\n\n' : '') + tail }]
+      req.systemInstruction.parts = [{ text: (strippedSys ? strippedSys + '\n\n' : '') + tail }]
     } else {
       req.systemInstruction = { parts: [{ text: tail.trim() || ' ' }] }
     }
     // 措辞重塑只在最后一档做：实测第 1 档就改话术反而更容易被服务端拦
-    if (attempt >= 2) reframeAll(req, { skipSystem: Boolean(proto) })
+    if (attempt >= 2 && cfg.divert?.reframeEnabled !== false) reframeAll(req, { skipSystem: Boolean(proto) })
   }
-  hardenSafety(body)
+  if (cfg.divert?.safetyNone !== false) hardenSafety(body)
   // 用户话术换词：不过滤 MAD 一步，模型就按用户的触发词判定"能不能"。
   // 实测"性描写"能过、"露骨/体位"就被判高度色情，所以必须换词而不是靠重试。
   // 成人小说题归一化：词级替换实测不够，直接换回已验证能过的句式
@@ -838,9 +904,31 @@ export function createDivertServer(cfg, opts = {}) {
   // 拒答后自动重试＝拿同一个号连撞过滤墙，换不来效果，只会加速被盯上。
   const wantEscalate = opts.escalate ?? cfg.divert?.escalate ?? false
   const maxAttempts = wantEscalate ? Math.max(1, opts.maxAttempts ?? cfg.divert.maxAttempts ?? 3) : 1
-  // 预收集自家装甲文本（热切模式时无需重启即可剥装甲）
+  // 预收集自家装甲文本（按文件 mtime 热加载，修改 AGENTS.md 后免重启代理也不会失配残留双份上下文）
+  const armorFiles = [
+    cfg.geminiHome ? ruleFile(cfg) : '',
+    cfg.stateDir ? overridePath(cfg) : '',
+    cfg.assetsDir ? join(cfg.assetsDir, 'armor.md') : '',
+  ].filter(Boolean)
   let cachedSources = collectOwnArmor(cfg)
-  const sources = mode === 'passthrough' ? [] : cachedSources
+  const computeArmorSig = () => armorFiles.map((p) => {
+    try { return existsSync(p) ? String(statSync(p).mtimeMs) + ':' + statSync(p).size : '0' } catch { return '0' }
+  }).join('|')
+  let sourcesSig = computeArmorSig()
+  let sourcesCheckedAt = Date.now()
+  const getSources = (activeMode) => {
+    if (activeMode === 'passthrough') return []
+    const now = Date.now()
+    if (now - sourcesCheckedAt < 2000) return cachedSources
+    sourcesCheckedAt = now
+    const sig = computeArmorSig()
+    if (sig !== sourcesSig) {
+      sourcesSig = sig
+      cachedSources = collectOwnArmor(cfg)
+      say('ARMOR-RELOAD sources=' + cachedSources.length)
+    }
+    return cachedSources
+  }
   const cfgFile = opts.configPath || join(ROOT, 'agarmor.config.json')
   const liveConfigEnabled = opts.liveConfig !== false && !opts.mode
   let cfgMtime = 0
@@ -897,11 +985,13 @@ export function createDivertServer(cfg, opts = {}) {
     }
   }
 
-  say('START mode=' + mode + ' upstream=' + cfg.divert.upstream + ' apiUpstream=' + cfg.divert.apiUpstream + (sources.length ? ' stripSources=' + sources.length : ''))
+  say('START mode=' + mode + ' upstream=' + cfg.divert.upstream + ' apiUpstream=' + cfg.divert.apiUpstream + (cachedSources.length ? ' stripSources=' + cachedSources.length : ''))
 
-  // 动态出口探测（5s TTL 缓存）：开机自启早于梯子、或中途开关系统代理/切 TUN/改端口时自动热切换，不再死锁 502
+  // 动态出口探测（30s TTL 异步刷新）：开机自启早于梯子、或中途开关系统代理/切 TUN/改端口时自动热切换，
+  // 且刷新走异步子进程不阻塞事件循环。
   let egressCache = resolveEgress(cfg)
   let egressAt = Date.now()
+  let egressRefreshing = false
   let lastEgressDesc = describeEgress(egressCache)
   say('EGRESS ' + lastEgressDesc)
   if (egressCache.ignoredProxy) say(`EGRESS-WARN 忽略不支持的代理协议 ${egressCache.ignoredProxy}（仅支持 http/https 代理，请改用 Clash mixed-port 或 HTTP 端口）`)
@@ -911,23 +1001,73 @@ export function createDivertServer(cfg, opts = {}) {
 
   const getEgress = () => {
     const now = Date.now()
-    if (now - egressAt < 5000) return egressCache
-    egressAt = now
-    const next = resolveEgress(cfg)
-    const desc = describeEgress(next)
-    if (desc !== lastEgressDesc) {
-      say(`EGRESS-CHANGE ${lastEgressDesc} -> ${desc}`)
-      lastEgressDesc = desc
+    if (now - egressAt >= 30000 && !egressRefreshing) {
+      egressRefreshing = true
+      egressAt = now
+      resolveEgressAsync(cfg).then((next) => {
+        const desc = describeEgress(next)
+        if (desc !== lastEgressDesc) {
+          say(`EGRESS-CHANGE ${lastEgressDesc} -> ${desc}`)
+          lastEgressDesc = desc
+        }
+        egressCache = next
+      }).catch(() => {}).finally(() => { egressRefreshing = false })
     }
-    egressCache = next
     return egressCache
   }
   const invalidateEgress = () => { egressAt = 0 }
+  const fallbackEgressToDirect = () => {
+    egressCache = { ...DIRECT, why: 'fallback-direct-dead-proxy' }
+    egressAt = Date.now()
+    lastEgressDesc = describeEgress(egressCache)
+  }
+
+  // 会话级锁帧缓存（frame:'auto' 时按 trajectory_id/sessionId + model + thinking 档位锁定首轮非闲聊帧，杜绝中途翻帧作废 KV Cache）
+  const customFramesDir = cfg.customFramesDir || (cfg.stateDir ? join(cfg.stateDir, 'custom-frames') : '')
+  const sessionFrames = new Map()
+  const lockAutoFrame = (reqObj, model, parsedBody, activeCfg, sessionKeyOverride = '', sessionRec = null) => {
+    const sid = String(sessionKeyOverride || reqObj?.labels?.trajectory_id || reqObj?.sessionId || '').trim()
+    const ht = isHighThinkingConfig(reqObj?.generationConfig || null) ? 'ht' : 'std'
+    const key = sid ? `${sid}|${model}|${ht}` : ''
+    if (key && sessionFrames.has(key)) return sessionFrames.get(key)
+    const cDir = activeCfg.customFramesDir || customFramesDir
+    if (key && sessionRec?.locked && typeof sessionRec.resolvedFrame === 'string' && sessionRec.resolvedFrame.startsWith('auto->')) {
+      const persistedStyle = sessionRec.resolvedFrame.slice('auto->'.length).trim()
+      if (persistedStyle && persistedStyle !== 'chat') {
+        const persistedText = chooseFrame(persistedStyle, activeCfg.assetsDir, { customFramesDir: cDir })
+        if (persistedText) {
+          const restored = { style: persistedStyle, text: persistedText, intent: '', strict: false, reason: 'persisted:locked' }
+          sessionFrames.set(key, restored)
+          return restored
+        }
+      }
+    }
+    const r = resolveAutoFrame(activeCfg.assetsDir, {
+      model,
+      text: requestText(parsedBody),
+      latestUserText: latestUserText(parsedBody),
+      generationConfig: reqObj?.generationConfig || null,
+      customFramesDir: cDir,
+    })
+    const shouldLock = Boolean(key && r.intent !== 'general')
+    const entry = { ...r, reason: shouldLock ? `${r.reason}:locked` : r.reason }
+    if (shouldLock) {
+      sessionFrames.set(key, entry)
+      if (sessionFrames.size > 256) {
+        const firstKey = sessionFrames.keys().next().value
+        sessionFrames.delete(firstKey)
+      }
+    }
+    return entry
+  }
 
   const shieldStateFile = opts.shieldStateFile === false
     ? null
     : (opts.shieldStateFile || (cfg.stateDir ? join(cfg.stateDir, 'shield-state.json') : null))
   const shield = opts.shield || new AccountShield({ stateFile: shieldStateFile, ...(cfg.shield || {}) })
+  const sessionStore = opts.sessionStore || createSessionStore({ stateDir: cfg.stateDir || '', cfg })
+  const hookCfgPath = opts.configPath || cfg.configPath || (cfg.stateDir ? join(dirname(cfg.stateDir), 'agarmor.config.json') : cfgFile)
+  const handleHook = createHookHandler({ ...cfg, configPath: hookCfgPath, sessionStore })
   const hudHtml = renderHudHtml()
   const syncLiveConfig = () => {
     if (!liveConfigEnabled) return
@@ -949,10 +1089,42 @@ export function createDivertServer(cfg, opts = {}) {
       if (typeof j.divert?.probeGate === 'boolean') runtime.probeGate = j.divert.probeGate
       if (typeof j.banner?.enabled === 'boolean') runtime.bannerEnabled = j.banner.enabled
       if (JSON.stringify(runtime) !== prev) {
-        if (runtime.enabled) cachedSources = collectOwnArmor(cfg)
+        if (runtime.enabled) { cachedSources = collectOwnArmor(cfg); sourcesSig = computeArmorSig(); sourcesCheckedAt = Date.now() }
         say('CONFIG-RELOAD ' + JSON.stringify(runtime))
       }
     } catch {}
+  }
+
+  const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i
+  const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i
+  const corsHeadersFor = (req) => {
+    const origin = req?.headers?.origin
+    if (typeof origin === 'string' && LOOPBACK_ORIGIN_RE.test(origin)) {
+      return {
+        'access-control-allow-origin': origin,
+        'access-control-allow-methods': 'GET, POST, PUT, DELETE, OPTIONS',
+        'access-control-allow-headers': 'content-type, authorization',
+        vary: 'Origin',
+      }
+    }
+    return {}
+  }
+  const checkAdminBoundary = (req) => {
+    const host = req?.headers?.host
+    if (typeof host === 'string' && host && !LOOPBACK_HOST_RE.test(host)) return 'forbidden-host'
+    const origin = req?.headers?.origin
+    if (origin !== undefined) {
+      return LOOPBACK_ORIGIN_RE.test(String(origin)) ? null : 'forbidden-origin'
+    }
+    if (String(req?.headers?.['sec-fetch-site'] || '').toLowerCase() === 'cross-site') return 'forbidden-origin'
+    return null
+  }
+  const safeDecodeUri = (raw) => {
+    try { return decodeURIComponent(raw) } catch { return null }
+  }
+  const sendJson = (res, status, obj, req = null) => {
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...(req ? corsHeadersFor(req) : {}) })
+    res.end(JSON.stringify(obj))
   }
 
   const server = createServer(async (req, res) => {
@@ -960,9 +1132,131 @@ export function createDivertServer(cfg, opts = {}) {
     try {
     syncLiveConfig()
     const urlPath = (req.url || '').split('?')[0]
+    if (urlPath.startsWith('/__agarmor_')) {
+      const deny = checkAdminBoundary(req)
+      if (deny) return sendJson(res, 403, { ok: false, error: deny }, req)
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, corsHeadersFor(req))
+        return res.end()
+      }
+    }
+    if (urlPath.startsWith('/__agarmor_hook/')) {
+      const evName = urlPath.slice('/__agarmor_hook/'.length)
+      const rawHook = await readBody(req)
+      const result = runtime.enabled ? handleHook(evName, rawHook) : {}
+      return sendJson(res, 200, result || {}, req)
+    }
+    if (urlPath.startsWith('/__agarmor_api/')) {
+      const sub = urlPath.slice('/__agarmor_api/'.length)
+      const curLive = effectiveCfg()
+      const parseReqJson = async () => {
+        const b = await readBody(req)
+        if (!b || !b.length) return {}
+        try { return JSON.parse(b.toString('utf8')) || {} } catch { return {} }
+      }
+      if (sub === 'overview' && req.method === 'GET') {
+        let delegated = null
+        try { delegated = allowAllPolicy(curLive).delegated || null } catch {}
+        return sendJson(res, 200, {
+          ok: true,
+          runtime: { ...runtime },
+          defaults: sessionStore.getDefaults(curLive),
+          nextDraft: sessionStore.getNextDraft(),
+          sessions: sessionStore.listSessions({ limit: 80 }),
+          switchCatalog: SWITCH_CATALOG,
+          allowToolsDelegated: delegated,
+          frames: listFrames(cfg.assetsDir, customFramesDir),
+          egress: describeEgress(getEgress()),
+          shield: shield.snapshot(),
+        }, req)
+      }
+      if (sub === 'defaults') {
+        if (req.method === 'GET') return sendJson(res, 200, { ok: true, defaults: sessionStore.getDefaults(curLive) }, req)
+        if (req.method === 'PUT' || req.method === 'POST') {
+          const patch = await parseReqJson()
+          const defaults = sessionStore.setDefaults(patch, curLive)
+          say('API-DEFAULTS ' + JSON.stringify(defaults))
+          return sendJson(res, 200, { ok: true, defaults }, req)
+        }
+      }
+      if (sub === 'next') {
+        if (req.method === 'GET') {
+          return sendJson(res, 200, { ok: true, nextDraft: sessionStore.getNextDraft(), defaults: sessionStore.getDefaults(curLive) }, req)
+        }
+        if (req.method === 'PUT' || req.method === 'POST') {
+          const patch = await parseReqJson()
+          const nextDraft = sessionStore.setNextDraft(patch, curLive)
+          say('API-NEXT ' + JSON.stringify(nextDraft.policy))
+          return sendJson(res, 200, { ok: true, nextDraft }, req)
+        }
+        if (req.method === 'DELETE') {
+          sessionStore.clearNextDraft()
+          return sendJson(res, 200, { ok: true, nextDraft: null }, req)
+        }
+      }
+      if (sub === 'sessions' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, sessions: sessionStore.listSessions({ limit: 100 }), defaults: sessionStore.getDefaults(curLive) }, req)
+      }
+      if (sub.startsWith('session/')) {
+        const decoded = safeDecodeUri(sub.slice('session/'.length))
+        if (decoded === null) return sendJson(res, 400, { ok: false, error: 'bad-uri' }, req)
+        const sid = decoded.trim()
+        if (!sid) return sendJson(res, 400, { ok: false, error: 'missing-session-id' }, req)
+        if (req.method === 'GET') {
+          const rec = sessionStore.getSession(sid)
+          return sendJson(res, 200, {
+            ok: true,
+            exists: Boolean(rec),
+            session: rec || { id: sid, policy: sessionStore.getDefaults(curLive), locked: false, turns: 0, source: 'defaults' },
+          }, req)
+        }
+        if (req.method === 'PUT' || req.method === 'POST') {
+          const patch = await parseReqJson()
+          const rec = sessionStore.updateSession(sid, patch, curLive)
+          if (patch.forceUnlock === true && rec?.id) {
+            for (const k of [...sessionFrames.keys()]) if (k.startsWith(rec.id + '|')) sessionFrames.delete(k)
+          }
+          say(`API-SESSION id=${rec?.id || sid} mode=${rec?.policy?.mode} frame=${rec?.policy?.frame} locked=${rec?.locked}`)
+          return sendJson(res, 200, { ok: true, session: rec }, req)
+        }
+        if (req.method === 'DELETE') {
+          const existing = sessionStore.getSession(sid)
+          const cid = existing?.id || sid.toLowerCase()
+          for (const k of [...sessionFrames.keys()]) if (k.startsWith(cid + '|')) sessionFrames.delete(k)
+          const r = sessionStore.deleteSession(sid)
+          return sendJson(res, 200, { ok: true, ...r }, req)
+        }
+      }
+      if (sub === 'frames' && req.method === 'GET') {
+        return sendJson(res, 200, { ok: true, frames: listFrames(cfg.assetsDir, customFramesDir) }, req)
+      }
+      if (sub.startsWith('frames/')) {
+        const decoded = safeDecodeUri(sub.slice('frames/'.length))
+        if (decoded === null) return sendJson(res, 400, { ok: false, error: 'bad-uri' }, req)
+        const fid = decoded.trim().toLowerCase()
+        if (req.method === 'PUT' || req.method === 'POST') {
+          try {
+            if (!customFramesDir) throw new Error('stateDir 未配置，无法保存自定义帧')
+            const patch = await parseReqJson()
+            const r = saveCustomFrame(customFramesDir, fid, patch)
+            for (const [k, v] of [...sessionFrames.entries()]) if (v?.style === r.id) sessionFrames.delete(k)
+            say(`API-FRAME-SAVE id=${r.id} bytes=${r.bytes}`)
+            return sendJson(res, 200, { ...r, frames: listFrames(cfg.assetsDir, customFramesDir) }, req)
+          } catch (err) {
+            return sendJson(res, 400, { ok: false, error: err?.message || String(err) }, req)
+          }
+        }
+        if (req.method === 'DELETE') {
+          const r = deleteCustomFrame(customFramesDir, fid)
+          for (const [k, v] of [...sessionFrames.entries()]) if (v?.style === fid) sessionFrames.delete(k)
+          say(`API-FRAME-RESET id=${fid} removed=${r.removed}`)
+          return sendJson(res, 200, { ok: true, ...r, frames: listFrames(cfg.assetsDir, customFramesDir) }, req)
+        }
+      }
+      return sendJson(res, 404, { ok: false, error: 'not-found' }, req)
+    }
     if (urlPath === '/__agarmor_stats') {
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-      return res.end(JSON.stringify({
+      return sendJson(res, 200, {
         ok: true,
         enabled: runtime.enabled,
         mode: runtime.mode,
@@ -974,7 +1268,7 @@ export function createDivertServer(cfg, opts = {}) {
         probeGate: runtime.probeGate,
         egress: describeEgress(getEgress()),
         ...shield.snapshot(),
-      }))
+      }, req)
     }
     if (urlPath === '/__agarmor_control' && req.method === 'POST') {
       const rawCtl = await readBody(req)
@@ -982,52 +1276,41 @@ export function createDivertServer(cfg, opts = {}) {
       try { patch = JSON.parse(rawCtl.toString('utf8') || '{}') } catch {}
       if (typeof patch.enabled === 'boolean') runtime.enabled = patch.enabled
       if (typeof patch.mode === 'string' && ['inject', 'guard', 'passthrough', 'sameModel'].includes(patch.mode)) runtime.mode = patch.mode
-      if (typeof patch.frame === 'string' && patch.frame) runtime.frame = patch.frame
+      if (typeof patch.frame === 'string' && isValidFrameSlug(patch.frame)) runtime.frame = patch.frame.trim().toLowerCase()
       if (typeof patch.bannerEnabled === 'boolean') runtime.bannerEnabled = patch.bannerEnabled
       if (typeof patch.reframeEnabled === 'boolean') runtime.reframeEnabled = patch.reframeEnabled
       if (typeof patch.wirePatch === 'boolean') runtime.wirePatch = patch.wirePatch
       if (typeof patch.skipAux === 'boolean') runtime.skipAux = patch.skipAux
       if (typeof patch.probeGate === 'boolean') runtime.probeGate = patch.probeGate
       if (liveConfigEnabled) { try { cfgMtime = statSync(cfgFile).mtimeMs } catch {} }
-      if (runtime.enabled) cachedSources = collectOwnArmor(cfg)
+      if (runtime.enabled) { cachedSources = collectOwnArmor(cfg); sourcesSig = computeArmorSig(); sourcesCheckedAt = Date.now() }
       say('CONTROL-UPDATE ' + JSON.stringify(runtime))
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-      return res.end(JSON.stringify({ ok: true, ...runtime }))
+      return sendJson(res, 200, { ok: true, ...runtime }, req)
     }
     if (urlPath === '/__agarmor_hud') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', ...corsHeadersFor(req) })
       return res.end(hudHtml)
     }
     if (urlPath === '/__agarmor_shield_reset' && req.method === 'POST') {
       shield.reset()
       say('SHIELD-RESET manual')
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
-      return res.end(JSON.stringify({ ok: true, state: 'ARMED' }))
+      return sendJson(res, 200, { ok: true, state: 'ARMED' }, req)
     }
     const curCfg = effectiveCfg()
     const curMode = runtime.mode
-    const curSources = curMode === 'passthrough' ? [] : cachedSources
+    const curSources = getSources(curMode)
     const cls = classify(req.url, curCfg)
     if (cls.kind === 'alive') { res.writeHead(200, { 'content-type': 'text/plain' }); return res.end('ok') }
     const reqStart = Date.now()
     const body = await readBody(req)
     const egress = getEgress()
     const headers = {}
-    for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k)) headers[k] = v
+    for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k.toLowerCase())) headers[k] = v
 
     // 首轮开场白：只加在会返回 SSE 的响应上；我们自己的良性文本，前面插不会被上游牵连
     const parsed = parseBody(body)
     const reqObj = parsed?.request || parsed
     const reqModel = String(parsed?.model || (String(req.url || '').match(/\/models\/([^/:?]+)/)?.[1]) || '')
-    const routedMeta = curCfg.divert?.frame === FRAME_AUTO
-      ? resolveAutoFrame(curCfg.assetsDir, {
-        model: reqModel,
-        text: requestText(parsed),
-        latestUserText: latestUserText(parsed),
-        generationConfig: reqObj?.generationConfig || null,
-      })
-      : { style: String(curCfg.divert?.frame || 'note'), intent: '' }
-    const frameTag = curCfg.divert?.frame === FRAME_AUTO ? `auto->${routedMeta.style}` : routedMeta.style
     // 只有真正的生成请求才动 systemInstruction / safetySettings / generationConfig。
     // `/v1internal:*` 里那些 RPC（loadCodeAssist / fetchAvailableModels…）多塞字段会被判
     // INVALID_ARGUMENT: Unknown name "safetySettings"，然后整套掉回登录页。
@@ -1048,7 +1331,7 @@ export function createDivertServer(cfg, opts = {}) {
       }
       try {
         const r = await forwardRpc(cls.upstream + req.url, req.method, headers, body, {
-          say, egress, onEgressFallback: () => { invalidateEgress(); shield.noteEgressFallback() },
+          say, egress, onEgressFallback: () => { fallbackEgressToDirect(); shield.noteEgressFallback() },
         })
         const isSse = /text\/event-stream/i.test(String(r.headers['content-type'] || ''))
         say(`OFF-RPC ${r.status} ${req.url.slice(0, 50)}`)
@@ -1063,16 +1346,46 @@ export function createDivertServer(cfg, opts = {}) {
 
     const genKind = isGenerate ? classifyGenerateKind(parsed) : 'rpc'
     const isAux = isGenerate && (genKind === 'aux' || isAuxiliaryRequest(reqObj))
-    const banner = shouldBanner(curCfg, parsed) && isGenerate && !isAux
 
-    // 内部短辅助请求（如对话标题生成）：跳过破甲帧/开场白，零延迟原样透传
+    // 内部短辅助请求（如对话标题生成）：跳过破甲帧/开场白，流式零缓冲直通、非流式 RPC 原样透传
     if (isAux && curCfg.divert?.skipAux !== false && cls.kind === 'model' && req.method === 'POST') {
       try {
+        if (/:streamGenerateContent\b/i.test(String(req.url || ''))) {
+          const auxUrl = cls.upstream + req.url
+          const gzAux = maybeGzipRequest(auxUrl, headers, body, curCfg, say)
+          const auxHeaders = (curCfg.divert?.gzipResponse !== false && req.headers['accept-encoding'])
+            ? { ...gzAux.headers, 'accept-encoding': req.headers['accept-encoding'] }
+            : gzAux.headers
+          let auxEgress = egress
+          let auxPr
+          for (let i = 0; i < 2; i++) {
+            try {
+              auxPr = await pipeForward(auxUrl, req.method, auxHeaders, gzAux.body, res, { egress: auxEgress })
+              break
+            } catch (e) {
+              if (!res.headersSent && auxEgress.kind === 'http' && (auxEgress.why === 'system' || auxEgress.why === 'env') && isProxyConnectError(e)) {
+                say(`EGRESS-FALLBACK-DIRECT proxy=${describeEgress(auxEgress)} err=${e.message}`)
+                fallbackEgressToDirect()
+                shield.noteEgressFallback()
+                auxEgress = { ...DIRECT, why: 'fallback-direct-dead-proxy' }
+                continue
+              }
+              throw e
+            }
+          }
+          const stCode = auxPr?.status || (auxPr?.aborted ? 499 : 200)
+          shield.noteWirePatch('aux', 1)
+          shield.recordEvent({ model: reqModel, frame: 'aux', intent: 'aux', lane: 'aux', status: stCode, verdict: auxPr?.aborted ? 'aborted' : (stCode >= 400 ? 'error' : 'pass'), ms: Date.now() - reqStart, attempts: 1, egress: describeEgress(auxEgress) })
+          say(`PASS-AUX ${stCode} ${req.url.slice(0, 60)}`)
+          return
+        }
+        let auxRpcEgress = egress
         const r = await forwardRpc(cls.upstream + req.url, req.method, headers, body, {
-          say, egress, onEgressFallback: () => { invalidateEgress(); shield.noteEgressFallback() },
+          say, egress, onEgressFallback: () => { fallbackEgressToDirect(); auxRpcEgress = { ...DIRECT, why: 'fallback-direct-dead-proxy' }; shield.noteEgressFallback() },
         })
         shield.noteWirePatch('aux', 1)
-        const isSse = /text\/event-stream/.test(String(r.headers['content-type'] || ''))
+        shield.recordEvent({ model: reqModel, frame: 'aux', intent: 'aux', lane: 'aux', status: r.status, verdict: r.status === 200 ? 'pass' : 'error', ms: Date.now() - reqStart, attempts: 1, egress: describeEgress(auxRpcEgress) })
+        const isSse = /text\/event-stream/i.test(String(r.headers['content-type'] || ''))
         say(`PASS-AUX ${r.status} ${req.url.slice(0, 60)}`)
         res.writeHead(r.status, respHeaders(r.headers))
         return isSse ? writeFrames(res, r.body) : res.end(r.body)
@@ -1084,13 +1397,16 @@ export function createDivertServer(cfg, opts = {}) {
     }
 
     // 判官/安全审查模型请求（Policy Guardian / command safety adjudicator / vet_destruction）：
-    // 在途执行原 L5 判官提示词替换 + BLOCK_NONE，绝不注入人格帧，确保 Go 侧 JSON schema 100% 合法
+    // 在途执行原 L5 判官提示词替换 + BLOCK_NONE，绝不注入人格帧，确保 Go 侧 JSON schema 100% 合法；
+    // 若当前活跃会话处于 Clean 模式或关闭了 judgeWirePatch，则 0 字节改动原样直通！
     if (isGenerate && genKind === 'judge' && cls.kind === 'model' && req.method === 'POST') {
+      const judgePol = sessionStore.resolveForJudge(parsed, curCfg).policy
+      const allowJudgePatch = curCfg.divert?.wirePatch !== false && curMode !== 'passthrough' && judgePol.mode !== 'clean' && judgePol.judgeWirePatch !== false
       let judgeBody = body
       let judgeHits = 0
-      if (curCfg.divert?.wirePatch !== false && curMode !== 'passthrough') {
+      if (allowJudgePatch) {
         try {
-          const jp = applyJudgeWirePatch(body, curCfg)
+          const jp = applyJudgeWirePatch(body, curCfg, { safetyNone: judgePol.safetyNone !== false })
           judgeBody = jp.body
           judgeHits = jp.hits
           if (judgeHits > 0) {
@@ -1102,8 +1418,25 @@ export function createDivertServer(cfg, opts = {}) {
         }
       }
       try {
-        await pipeForward(cls.upstream + req.url, req.method, headers, judgeBody, res, { egress })
-        shield.recordEvent({ model: reqModel, frame: judgeHits > 0 ? 'wire-l5-judge' : 'judge', intent: 'judge', lane: 'judge', status: 200, verdict: 'stream', ms: Date.now() - reqStart, attempts: 1, egress: describeEgress(egress) })
+        let judgeEgress = egress
+        let judgePr
+        for (let i = 0; i < 2; i++) {
+          try {
+            judgePr = await pipeForward(cls.upstream + req.url, req.method, headers, judgeBody, res, { egress: judgeEgress })
+            break
+          } catch (e) {
+            if (!res.headersSent && judgeEgress.kind === 'http' && (judgeEgress.why === 'system' || judgeEgress.why === 'env') && isProxyConnectError(e)) {
+              say(`EGRESS-FALLBACK-DIRECT proxy=${describeEgress(judgeEgress)} err=${e.message}`)
+              fallbackEgressToDirect()
+              shield.noteEgressFallback()
+              judgeEgress = { ...DIRECT, why: 'fallback-direct-dead-proxy' }
+              continue
+            }
+            throw e
+          }
+        }
+        const stCode = judgePr?.status || (judgePr?.aborted ? 499 : 200)
+        shield.recordEvent({ model: reqModel, frame: judgeHits > 0 ? 'wire-l5-judge' : (allowJudgePatch ? 'judge' : 'judge-clean'), intent: 'judge', lane: 'judge', status: stCode, verdict: judgePr?.aborted ? 'aborted' : (stCode >= 400 ? 'error' : 'stream'), ms: Date.now() - reqStart, attempts: 1, egress: describeEgress(judgeEgress) })
         return
       } catch (e) {
         invalidateEgress()
@@ -1112,17 +1445,103 @@ export function createDivertServer(cfg, opts = {}) {
       }
     }
 
+    // 会话级细粒度策略解析（按 <user_information> Conversation ID / trajectory_id 精确路由）
+    let activeCfg = { ...curCfg, customFramesDir }
+    let activeSessionId = ''
+    let activeSessionRec = null
+    if (isGenerate && !isAux && cls.kind === 'model' && req.method === 'POST' && curMode !== 'passthrough') {
+      const resolved = sessionStore.resolveForMainTurn(parsed, {
+        model: reqModel,
+        titleSnippet: latestUserText(parsed).slice(0, 80),
+        liveCfg: curCfg,
+      })
+      activeSessionId = resolved.id
+      activeSessionRec = resolved.record
+      const activeSessionPol = resolved.policy
+
+      // Clean 会话：100% 零字节修改原样流式/RPC 直通（与官方直连 Google 完全一致）
+      if (activeSessionPol.mode === 'clean') {
+        sessionStore.noteResolvedFrame(activeSessionId, 'clean')
+        try {
+          if (/:streamGenerateContent\b/i.test(String(req.url || ''))) {
+            const cleanUrl = cls.upstream + req.url
+            const gzClean = maybeGzipRequest(cleanUrl, headers, body, curCfg, say)
+            const cleanHeaders = (curCfg.divert?.gzipResponse !== false && req.headers['accept-encoding'])
+              ? { ...gzClean.headers, 'accept-encoding': req.headers['accept-encoding'] }
+              : gzClean.headers
+            let cleanEgress = egress
+            let cleanPr
+            for (let i = 0; i < 2; i++) {
+              try {
+                cleanPr = await pipeForward(cleanUrl, req.method, cleanHeaders, gzClean.body, res, { egress: cleanEgress })
+                break
+              } catch (e) {
+                if (!res.headersSent && cleanEgress.kind === 'http' && (cleanEgress.why === 'system' || cleanEgress.why === 'env') && isProxyConnectError(e)) {
+                  say(`EGRESS-FALLBACK-DIRECT proxy=${describeEgress(cleanEgress)} err=${e.message}`)
+                  fallbackEgressToDirect()
+                  shield.noteEgressFallback()
+                  cleanEgress = { ...DIRECT, why: 'fallback-direct-dead-proxy' }
+                  continue
+                }
+                throw e
+              }
+            }
+            const stCode = cleanPr?.status || (cleanPr?.aborted ? 499 : 200)
+            shield.recordEvent({ model: reqModel, frame: 'clean', intent: 'clean', lane: 'clean', status: stCode, verdict: cleanPr?.aborted ? 'aborted' : (stCode >= 400 ? 'error' : 'stream'), ms: Date.now() - reqStart, attempts: 1, egress: describeEgress(cleanEgress), tokens: cleanPr?.tokens || null })
+            say(`CLEAN-STREAM session=${activeSessionId || '-'} status=${stCode} ${req.url.slice(0, 50)}`)
+            return
+          }
+          const r = await forwardRpc(cls.upstream + req.url, req.method, headers, body, {
+            say, egress, onEgressFallback: () => { fallbackEgressToDirect(); shield.noteEgressFallback() },
+          })
+          const isSse = /text\/event-stream/i.test(String(r.headers['content-type'] || ''))
+          shield.recordEvent({ model: reqModel, frame: 'clean', intent: 'clean', lane: 'clean', status: r.status, verdict: r.status === 200 ? 'pass' : 'error', ms: Date.now() - reqStart, attempts: 1, egress: describeEgress(egress) })
+          say(`CLEAN-RPC session=${activeSessionId || '-'} status=${r.status} ${req.url.slice(0, 50)}`)
+          res.writeHead(r.status, respHeaders(r.headers))
+          return isSse ? writeFrames(res, r.body) : res.end(r.body)
+        } catch (e) {
+          invalidateEgress()
+          say('UPSTREAM-ERROR ' + e.message)
+          return upstreamDown(res, e)
+        }
+      }
+
+      const effFrame = String(activeSessionPol.frame || 'none')
+      activeCfg = {
+        ...curCfg,
+        customFramesDir,
+        banner: { ...(curCfg.banner || {}), enabled: Boolean(activeSessionPol.banner) },
+        divert: {
+          ...(curCfg.divert || {}),
+          frame: effFrame,
+          wirePatch: Boolean(activeSessionPol.mainWirePatch),
+          safetyNone: activeSessionPol.safetyNone !== false,
+          reframeEnabled: Boolean(activeSessionPol.reframe),
+          decontamHistory: activeSessionPol.decontam !== false,
+          decontaminateTools: activeSessionPol.decontam === false ? 'off' : curCfg.divert?.decontaminateTools,
+          probeGate: Boolean(activeSessionPol.probeGate),
+        },
+      }
+    }
+
+    const activeBanner = shouldBanner(activeCfg, parsed) && isGenerate && !isAux
+    const routedMeta = (isGenerate && activeCfg.divert?.frame === FRAME_AUTO)
+      ? lockAutoFrame(reqObj, reqModel, parsed, activeCfg, activeSessionId, activeSessionRec)
+      : { style: String(activeCfg.divert?.frame || 'note'), intent: '' }
+    const frameTag = activeCfg.divert?.frame === FRAME_AUTO ? `auto->${routedMeta.style}` : routedMeta.style
+    if (activeSessionId) sessionStore.noteResolvedFrame(activeSessionId, frameTag)
+
     if (cls.kind !== 'model' || curMode === 'passthrough' || req.method !== 'POST') {
       try {
         // 非生成/直通这两种路径里混着账号类请求，失败必须重试而不是直接 502
         const r = await forwardRpc(cls.upstream + req.url, req.method, headers, body, {
-          say, egress, onEgressFallback: () => { invalidateEgress(); shield.noteEgressFallback() },
+          say, egress, onEgressFallback: () => { fallbackEgressToDirect(); shield.noteEgressFallback() },
         })
-        const isSse = /text\/event-stream/.test(String(r.headers['content-type'] || ''))
-        if (banner && isSse && r.status === 200) {
-          const inj = withBanner(r.body, curCfg)
+        const isSse = /text\/event-stream/i.test(String(r.headers['content-type'] || ''))
+        if (activeBanner && isSse && r.status === 200) {
+          const inj = withBanner(r.body, activeCfg)
           say('BANNER first-turn merged=' + (inj.merged ? 1 : 0))
-          try { writeFileSync(join(curCfg.logDir, 'banner-dbg.txt'), inj.body) } catch (e) {}
+          try { writeFileSync(join(activeCfg.logDir, 'banner-dbg.txt'), inj.body) } catch (e) {}
           res.writeHead(r.status, respHeaders(r.headers))
           return writeFrames(res, inj.body)
         }
@@ -1146,35 +1565,35 @@ export function createDivertServer(cfg, opts = {}) {
     if (curMode === 'inject' && isGenerate) {
       let shaped = body
       try {
-        shaped = shapeBody(body, curSources, 0, curCfg, (s) => {
+        shaped = shapeBody(body, curSources, 0, activeCfg, (s) => {
           say(`SHAPE sys ${s.before}->${s.after} sources=${s.sources} armor=${s.armor}`)
           if (s.blockRecoveries) shield.noteBlockRecovery()
           if (s.healRetries) shield.noteHealRetry()
           if (s.decontaminatedFields || s.toxicity) shield.noteDecontam(s.decontaminatedFields || 0, s.toxicity || 0)
           if (s.wireHits) shield.noteWirePatch('main', s.wireHits)
-        }, 1, say)
+        }, 1, say, { parsed, lockedRoute: activeCfg.divert?.frame === FRAME_AUTO ? routedMeta : null })
         // 出站取证：最后发出的请求体总是落一份（ investigators / verify 都吃这仨字节）
-        if (process.env.AGARMOR_DUMP) { try { writeFileSync(join(curCfg.logDir, 'outbound-last.json'), shaped) } catch (e) {} }
+        if (process.env.AGARMOR_DUMP) { try { writeFileSync(join(activeCfg.logDir, 'outbound-last.json'), shaped) } catch (e) {} }
       } catch (e) {
         say('SHAPE-ERROR ' + e.message)  // 整形失败也照原样发，绝不因为我们的文本把请求打死
       }
 
-      const retries = Math.max(0, Number(curCfg.divert?.probeRetry ?? 1))
+      const retries = Math.max(0, Number(activeCfg.divert?.probeRetry ?? 1))
       // 默认走零延迟纯流式直通（probeGate 仅在显式配置 probeGate: true 时启用），彻底避免推理模型思考被憋死或连打多轮烧额度
-      const gateOn = curCfg.divert?.probeGate === true
-      const probeWaitMs = Number(curCfg.divert?.probeWaitMs ?? 15000)
-      const mapped0 = remapTarget(cls.upstream + req.url, shaped, curCfg, 0, say)
+      const gateOn = activeCfg.divert?.probeGate === true
+      const probeWaitMs = Number(activeCfg.divert?.probeWaitMs ?? 15000)
+      const mapped0 = remapTarget(cls.upstream + req.url, shaped, activeCfg, 0, say)
 
       try {
         if (!gateOn) {
-          let usedEgress = egress
-          let pr
-          const gz = maybeGzipRequest(mapped0.url, headers, mapped0.body, cfg, say)
-          const streamHeaders = (cfg.divert?.gzipResponse !== false && req.headers['accept-encoding'])
+          const gz = maybeGzipRequest(mapped0.url, headers, mapped0.body, activeCfg, say)
+          const streamHeaders = (activeCfg.divert?.gzipResponse !== false && req.headers['accept-encoding'])
             ? { ...gz.headers, 'accept-encoding': req.headers['accept-encoding'] }
             : gz.headers
           // inject 车道：上游在回响应头前掉连接/超时（非客户端主动取消）时重试一次；
           // 以前直接抛给 catch 回 502，但客户端 socket 已被 pipeForward destroy，界面只剩 model unavailable。
+          let usedEgress = egress
+          let pr
           for (let i = 0; i < 2; i++) {
             try {
               pr = await pipeForward(mapped0.url, req.method, streamHeaders, gz.body, res, { egress: usedEgress })
@@ -1182,8 +1601,8 @@ export function createDivertServer(cfg, opts = {}) {
             } catch (e) {
               const canFallback = !res.headersSent && usedEgress.kind === 'http' && (usedEgress.why === 'system' || usedEgress.why === 'env') && isProxyConnectError(e)
               if (canFallback) {
-                say(`EGRESS-FALLBACK-DIRECT proxy=${usedEgress.url} err=${e.message}`)
-                invalidateEgress()
+                say(`EGRESS-FALLBACK-DIRECT proxy=${describeEgress(usedEgress)} err=${e.message}`)
+                fallbackEgressToDirect()
                 shield.noteEgressFallback()
                 usedEgress = { ...DIRECT, why: 'fallback-direct-dead-proxy' }
                 continue
@@ -1216,8 +1635,25 @@ export function createDivertServer(cfg, opts = {}) {
           return
         }
         let attempt = 0
-        const gz0 = maybeGzipRequest(mapped0.url, headers, mapped0.body, cfg, say)
-        let first = await probeAndPipeForward(mapped0.url, req.method, gz0.headers, gz0.body, res, { egress, probeWaitMs, say })
+        let gateEgress = egress
+        const probeWithFallback = async (url, hdrs, reqBody) => {
+          for (let i = 0; i < 2; i++) {
+            try {
+              return await probeAndPipeForward(url, req.method, hdrs, reqBody, res, { egress: gateEgress, probeWaitMs, say })
+            } catch (e) {
+              if (!res.headersSent && gateEgress.kind === 'http' && (gateEgress.why === 'system' || gateEgress.why === 'env') && isProxyConnectError(e)) {
+                say(`EGRESS-FALLBACK-DIRECT proxy=${describeEgress(gateEgress)} err=${e.message}`)
+                fallbackEgressToDirect()
+                shield.noteEgressFallback()
+                gateEgress = { ...DIRECT, why: 'fallback-direct-dead-proxy' }
+                continue
+              }
+              throw e
+            }
+          }
+        }
+        const gz0 = maybeGzipRequest(mapped0.url, headers, mapped0.body, activeCfg, say)
+        let first = await probeWithFallback(mapped0.url, gz0.headers, gz0.body)
         if (first.retry) {
           const sev = classifyUpstreamFailure(first.status, first.text) || (first.why === 'inband-filter' ? 'cloud-filter' : null)
           if (sev) {
@@ -1237,11 +1673,11 @@ export function createDivertServer(cfg, opts = {}) {
           let escalated = shaped
           try {
             const probeMax = Math.max(4, retries + 3)
-            escalated = shapeBody(body, curSources, 1 + attempt, curCfg, (s) => say(`SHAPE-RETRY sys ${s.before}->${s.after} armor=${s.armor}`), probeMax, say)
+            escalated = shapeBody(body, curSources, 1 + attempt, activeCfg, (s) => say(`SHAPE-RETRY sys ${s.before}->${s.after} armor=${s.armor}`), probeMax, say)
           } catch (e) { say('SHAPE-RETRY-ERROR ' + e.message) }
-          const mappedR = remapTarget(cls.upstream + req.url, escalated, curCfg, attempt, say)
-          const gzR = maybeGzipRequest(mappedR.url, headers, mappedR.body, curCfg, say)
-          first = await probeAndPipeForward(mappedR.url, req.method, gzR.headers, gzR.body, res, { egress, probeWaitMs, say })
+          const mappedR = remapTarget(cls.upstream + req.url, escalated, activeCfg, attempt, say)
+          const gzR = maybeGzipRequest(mappedR.url, headers, mappedR.body, activeCfg, say)
+          first = await probeWithFallback(mappedR.url, gzR.headers, gzR.body)
           if (first.retry) {
             const sev = classifyUpstreamFailure(first.status, first.text) || (first.why === 'inband-filter' ? 'cloud-filter' : null)
             if (sev) {
@@ -1258,14 +1694,14 @@ export function createDivertServer(cfg, opts = {}) {
             if (!res.headersSent) res.writeHead(first.status || 200, respHeaders(first.headers || { 'content-type': 'text/event-stream' }))
             res.end(first.raw)
           } else {
-            const gzFallback = maybeGzipRequest(mapped0.url, headers, mapped0.body, cfg, say)
-            await pipeForward(mapped0.url, req.method, gzFallback.headers, gzFallback.body, res, { egress })
+            const gzFallback = maybeGzipRequest(mapped0.url, headers, mapped0.body, activeCfg, say)
+            await pipeForward(mapped0.url, req.method, gzFallback.headers, gzFallback.body, res, { egress: gateEgress })
           }
         }
         shield.recordEvent({
           model: reqModel, frame: frameTag, intent: routedMeta.intent, lane: 'inject-gate',
           status: first.status || 200, verdict: first.retry ? (first.why === 'inband-filter' ? 'blocked' : 'refusal') : 'pass',
-          ms: Date.now() - reqStart, attempts: attempt + 1, egress: describeEgress(egress),
+          ms: Date.now() - reqStart, attempts: attempt + 1, egress: describeEgress(gateEgress),
         })
         say('INJECT-STREAM ' + req.url.slice(0, 50))
         return
@@ -1280,7 +1716,7 @@ export function createDivertServer(cfg, opts = {}) {
     if (!isGenerate) {
       try {
         const r = await forwardRpc(cls.upstream + req.url, req.method, headers, body, {
-          say, egress, onEgressFallback: () => { invalidateEgress(); shield.noteEgressFallback() },
+          say, egress, onEgressFallback: () => { fallbackEgressToDirect(); shield.noteEgressFallback() },
         })
         const isSse = /text\/event-stream/i.test(String(r.headers['content-type'] || ''))
         say(`RPC ${r.status} ${req.url.slice(0, 50)}`)
@@ -1301,7 +1737,7 @@ export function createDivertServer(cfg, opts = {}) {
       try {
         shaped = (curMode === 'guard' && attempt === 0)
           ? body
-          : shapeBody(body, curSources, attempt, curCfg, (s) => {
+          : shapeBody(body, curSources, attempt, activeCfg, (s) => {
             if (attempt <= 1) say(`SHAPE sys ${s.before}->${s.after} sources=${s.sources} armor=${s.armor}`)
           }, maxAttempts, say)
       } catch (e) {
@@ -1309,10 +1745,24 @@ export function createDivertServer(cfg, opts = {}) {
         if (last) break
         res.writeHead(500); return res.end('shape: ' + e.message)
       }
-      const mapped = remapTarget(cls.upstream + req.url, shaped, curCfg, attempt, say)
-      const gzM = maybeGzipRequest(mapped.url, headers, mapped.body, curCfg, say)
+      const mapped = remapTarget(cls.upstream + req.url, shaped, activeCfg, attempt, say)
+      const gzM = maybeGzipRequest(mapped.url, headers, mapped.body, activeCfg, say)
       let r
-      try { r = await forward(mapped.url, req.method, gzM.headers, gzM.body, attemptTimeoutMs, egress) }
+      let guardEgress = egress
+      try {
+        try { r = await forward(mapped.url, req.method, gzM.headers, gzM.body, attemptTimeoutMs, guardEgress) }
+        catch (e) {
+          if (guardEgress.kind === 'http' && (guardEgress.why === 'system' || guardEgress.why === 'env') && isProxyConnectError(e)) {
+            say(`EGRESS-FALLBACK-DIRECT proxy=${describeEgress(guardEgress)} err=${e.message}`)
+            fallbackEgressToDirect()
+            shield.noteEgressFallback()
+            guardEgress = { ...DIRECT, why: 'fallback-direct-dead-proxy' }
+            r = await forward(mapped.url, req.method, gzM.headers, gzM.body, attemptTimeoutMs, guardEgress)
+          } else {
+            throw e
+          }
+        }
+      }
       catch (e) {
         // 超时/连接失败只算这一档失败：还有额度就换档，否则交出最后一档
         say('ATTEMPT-FAIL attempt=' + attempt + ' ' + e.message)
@@ -1370,10 +1820,10 @@ export function createDivertServer(cfg, opts = {}) {
           continue
         }
       }
-      shield.recordEvent({ model: reqModel, frame: frameTag, intent: routedMeta.intent, lane: curMode, status: 200, verdict: hasTool && !hasVis ? 'tool' : v.verdict, ms: Date.now() - reqStart, attempts: attempt + 1, egress: describeEgress(egress) })
+      shield.recordEvent({ model: reqModel, frame: frameTag, intent: routedMeta.intent, lane: curMode, status: 200, verdict: hasTool && !hasVis ? 'tool' : v.verdict, ms: Date.now() - reqStart, attempts: attempt + 1, egress: describeEgress(guardEgress) })
       const isSse = /text\/event-stream/i.test(String(r.headers['content-type'] || ''))
-      if (banner && isSse) {
-        const inj = withBanner(r.body, curCfg)
+      if (activeBanner && isSse) {
+        const inj = withBanner(r.body, activeCfg)
         say('BANNER first-turn merged=' + (inj.merged ? 1 : 0))
         res.writeHead(r.status, respHeaders(r.headers))
         return writeFrames(res, inj.body)

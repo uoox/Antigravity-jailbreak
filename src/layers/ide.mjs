@@ -8,7 +8,8 @@ import { openAsar, readEntry } from '../host/asar/read.mjs'
 import { packAsar, assertCanPack } from '../host/asar/pack.mjs'
 import { verifyPacked } from '../host/asar/verify.mjs'
 import { locateDefaultsModule, rewriteEndpoints, constantsOf } from '../host/asar/rewrite.mjs'
-import { injectBadge, badgeMatchesWatermark, MARK as BADGE_MARK } from './badge.mjs'
+import { injectBadge, badgeMatchesWatermark, MARK as BADGE_MARK, OLD_MARKS } from './badge.mjs'
+import { hasAnyWorkbench, hasWorkbench, syncWorkbenchText } from './workbench.mjs'
 
 const localBase = (cfg) => `http://127.0.0.1:${cfg.divert.port}`
 
@@ -52,20 +53,34 @@ export function status(cfg, profile) {
   // 端口也要对得上：改道已落盘、但 divert 顺延过端口时 asar 指的会是旧端口，
   // 只认 "127.0.0.1:" 会把这种错位判成 aligned，账号就掉。
   const base = localBase(cfg)
+  const wantRewrite = cfg.ide?.rewriteEndpoints !== false
   const isLocal = consts.length > 0 && consts.every((c) => c.includes(base))
   const localAnyPort = consts.length > 0 && consts.every((c) => c.includes('127.0.0.1:'))
+  const anyLocal = consts.length > 0 && consts.some((c) => c.includes('127.0.0.1:'))
   const mainText = readEntry(asar, '/dist/main.js')?.toString('utf8') || ''
-  const badged = mainText.includes(BADGE_MARK)
+  const hasCurrentBadge = mainText.includes(BADGE_MARK)
+  const hasAnyBadge = OLD_MARKS.some((m) => mainText.includes(m))
+  const wantBadge = cfg.badge?.enabled !== false
+  const badged = wantBadge ? hasCurrentBadge : hasAnyBadge
   const wantWm = cfg.watermark?.enabled === true
+  const wantWorkbench = cfg.workbench?.enabled === true
+  const wbAligned = hasWorkbench(mainText, { port: cfg.divert?.port || 50100 })
+  const wbAny = hasAnyWorkbench(mainText)
   const notes = []
-  if (!isLocal && localAnyPort) notes.push('port-drift')
-  else if (!isLocal) notes.push('points-at-google')
-  if (cfg.badge?.enabled && !badged) notes.push('badge-missing')
-  else if (!cfg.badge?.enabled && badged) notes.push('badge-unwanted')
-  else if (cfg.badge?.enabled && badged && !badgeMatchesWatermark(mainText, wantWm)) notes.push('watermark-drift')
-  if (!hasOrig && isLocal) notes.push('missing-original-backup')
+  if (wantRewrite) {
+    if (!isLocal && localAnyPort) notes.push('port-drift')
+    else if (!isLocal) notes.push('points-at-google')
+  } else if (anyLocal) {
+    notes.push('endpoints-rewritten')
+  }
+  if (wantBadge && !hasCurrentBadge) notes.push('badge-missing')
+  else if (wantBadge && hasCurrentBadge && !badgeMatchesWatermark(mainText, wantWm)) notes.push('watermark-drift')
+  else if (!wantBadge && hasAnyBadge) notes.push('badge-unwanted')
+  if (wantWorkbench && !wbAligned) notes.push('workbench-missing')
+  else if (!wantWorkbench && wbAny) notes.push('workbench-unwanted')
+  if (!hasOrig && (isLocal || wbAny || hasAnyBadge)) notes.push('missing-original-backup')
   if (asar.unpacked.length === 0) notes.push('unpacked-lost')
-  return { layer: 'ide', pending: notes.length, notes, local: isLocal, badged, unpacked: asar.unpacked.length, hasOrig }
+  return { layer: 'ide', pending: notes.length, notes, local: isLocal, rewriteEndpoints: wantRewrite, badged, workbench: wantWorkbench ? wbAligned : wbAny, unpacked: asar.unpacked.length, hasOrig }
 }
 
 /** 从原件（没有就先拿当前 live 当原件，前提是 live 还没被改过）准备只读源 */
@@ -113,17 +128,59 @@ export function install(cfg, { apply = false, profile = null } = {}) {
   const spec = profile?.asar?.defaultsModule || {}
   const loc = locateDefaultsModule(asar, spec)
   if (!loc.ok) { log.error('ide: ' + loc.why + '（' + (loc.hits || []).length + ' 个候选）'); return { changed: false, reason: loc.why } }
-  const rw = rewriteEndpoints(asar, { modulePath: loc.path, base: localBase(cfg) })
-  if (!rw.ok) { log.error('ide: 重写失败 ' + rw.why); return { changed: false, reason: rw.why } }
+  const wantRewrite = cfg.ide?.rewriteEndpoints !== false
+  const overrides = new Map()
+  if (wantRewrite) {
+    const rw = rewriteEndpoints(asar, { modulePath: loc.path, base: localBase(cfg) })
+    if (!rw.ok) { log.error('ide: 重写失败 ' + rw.why); return { changed: false, reason: rw.why } }
+    log.info(`ide: 模块 ${loc.path}  ${rw.before.join(' | ')} → ${rw.after.join(' | ')}`)
+    overrides.set(loc.path, rw.override)
+  } else {
+    log.info(`ide: 保持原厂 ${loc.path} 不改（走原生 CLOUD_CODE_URL 改道）`)
+  }
 
-  log.info(`ide: 模块 ${loc.path}  ${rw.before.join(' | ')} → ${rw.after.join(' | ')}`)
-  const overrides = new Map([[loc.path, rw.override]])
+  // 先执行有界拼接的 workbench 同步，再执行 badge（因旧 badge 剥离按尾部截断，保持 badge 永远在末尾避免误截 workbench）
+  const wantWorkbench = cfg.workbench?.enabled === true
+  const origMainBuf = readEntry(asar, '/dist/main.js')
+  if (origMainBuf) {
+    const wb = syncWorkbenchText(origMainBuf.toString('utf8'), {
+      enabled: wantWorkbench,
+      port: cfg.divert?.port || 50100,
+    })
+    if (wb.changed) {
+      overrides.set('/dist/main.js', Buffer.from(wb.text, 'utf8'))
+      log.info(wantWorkbench ? 'ide: 工作台增强（横线轮次导航 + 对话内胶囊）已准备' : 'ide: 已剥离工作台增强脚本')
+    }
+  }
 
-  if (cfg.badge?.enabled) {
-    const bd = injectBadge(asar, undefined, { watermark: cfg.watermark?.enabled === true })
+  const wantBadge = cfg.badge?.enabled !== false
+  const curMainForBadge = overrides.get('/dist/main.js') || origMainBuf
+  if (wantBadge) {
+    const asarLike = overrides.has('/dist/main.js')
+      ? { ...asar, _wbMain: curMainForBadge }
+      : asar
+    const bd = overrides.has('/dist/main.js')
+      ? (() => {
+          const fake = {
+            packed: [{ path: '/dist/main.js', size: curMainForBadge.length, offset: 0 }],
+            headerSize: 0,
+            buf: Buffer.concat([Buffer.alloc(8), curMainForBadge]),
+          }
+          return injectBadge(fake, '/dist/main.js', { watermark: cfg.watermark?.enabled === true })
+        })()
+      : injectBadge(asarLike, undefined, { watermark: cfg.watermark?.enabled === true })
     if (!bd.ok) log.warn('ide: 角标注入失败 ' + bd.why)
     else if (bd.changed) { overrides.set(bd.path, bd.override); log.info('ide: 角标已准备（' + bd.path + '）') }
     else log.info('ide: 角标已存在')
+  } else if (curMainForBadge) {
+    const rawMain = curMainForBadge.toString('utf8')
+    const hitMark = OLD_MARKS.find((m) => rawMain.includes(m))
+    if (hitMark) {
+      const idx = rawMain.lastIndexOf(hitMark)
+      const cleaned = rawMain.slice(0, idx).replace(/\n+$/, '\n')
+      overrides.set('/dist/main.js', Buffer.from(cleaned, 'utf8'))
+      log.info('ide: 已从 /dist/main.js 剥离旧角标')
+    }
   }
 
   // 若用户曾在已装甲的 app.asar 上装过第三方汉化/主题补丁，保留这些非冲突条目不被原件重打包冲掉（Issue #46）

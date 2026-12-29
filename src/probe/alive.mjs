@@ -119,5 +119,6 @@ export async function aliveReport(cfg) {
   if (!app.running) reasons.push('app-not-running')
   if (!ls.running) reasons.push('ls-not-running')
   if (!divert.listening) reasons.push('divert-not-listening')
+  else if (!http.ok) reasons.push('divert-unhealthy')
   return { app, ls, divert, http, reasons, ok: reasons.length === 0 }
 }

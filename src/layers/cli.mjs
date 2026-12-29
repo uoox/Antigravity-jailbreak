@@ -9,9 +9,9 @@
 //   2) 改道：CLI 走 OAuth/cloudcode 链路时官方提供 CLOUD_CODE_URL 环境变量改道口（实测请求会进本地代理，
 //      出站整形/帧注入照常生效），直连 Gemini API 模式用 GOOGLE_GEMINI_BASE_URL。
 //      写进 shell rc 的带标记块，同时用 AGY_CLI_DISABLE_AUTO_UPDATE=1 防止 CLI 自动升级冲掉补丁。
-import { existsSync, readFileSync, renameSync, copyFileSync, rmSync, chmodSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, copyFileSync, rmSync, chmodSync, statSync, lstatSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { join, delimiter } from 'node:path'
+import { join, dirname, delimiter } from 'node:path'
 import { atomicWrite, readJson, sha256, stripBom } from '../util/fs.mjs'
 import { log } from '../util/log.mjs'
 import { applyEdits, diffRanges, changesWithin, resolveOverlaps } from '../util/bytes.mjs'
@@ -21,11 +21,13 @@ import { verifyBinary } from '../host/verify.mjs'
 import { OWN_MARKER_DEFAULT, loadProfile } from '../host/profile.mjs'
 import { saveOriginal, restoreOriginal, refreshStaleOriginal, getOriginal, originalKeyFor } from '../state/backups.mjs'
 import { listProfiles, profilePath } from '../util/paths.mjs'
-import { HOME, IS_MAC, IS_WIN, adhocSignFile } from '../util/platform.mjs'
+import { HOME, IS_MAC, IS_WIN, adhocSignFile, hasValidCodeSignature } from '../util/platform.mjs'
 
 export const MIN_CLI_BYTES = 50 * 1024 * 1024
 export const CLI_ENV_BEGIN = '# >>> agarmor agy-cli >>>'
 export const CLI_ENV_END = '# <<< agarmor agy-cli <<<'
+export const WRAPPER_ENV_BEGIN = '# >>> agarmor agy-wrapper >>>'
+export const WRAPPER_ENV_END = '# <<< agarmor agy-wrapper <<<'
 const ANCHOR = '**Core Safety Principles:**'
 
 /** 发现真正要打补丁的 CLI 二进制：
@@ -87,11 +89,57 @@ export function pickProfile(cfg, buf) {
 // ── 改道环境变量（shell rc 标记块） ────────────────────────────────────
 
 export function rcFiles() {
-  const all = ['.zshrc', '.zprofile', '.bashrc', '.bash_profile'].map((f) => join(HOME, f))
+  // .zshenv 必须纳入：macOS/Linux 上非交互子进程（Agent/IDE/launchd/zsh -c）只读 .zshenv 不读 .zshrc/.zprofile，
+  // 漏掉会导致后台调用的 agy 绕过本地代理并触发后台自动更新冲掉 agy.real 二进制补丁。
+  const all = ['.zshenv', '.zshrc', '.zprofile', '.bashrc', '.bash_profile'].map((f) => join(HOME, f))
   const exist = all.filter((p) => existsSync(p))
   if (exist.length) return exist
   // Windows 默认没有 zsh，不凭空造一个不存在的 ~/.zshrc 导致 status 误报 env-missing
   return IS_WIN ? [] : [join(HOME, '.zshrc')]
+}
+
+/** 识别同目录下调用 agy.real 的薄 shell wrapper（如 ~/.local/bin/agy），兜底直调 execFile 绕过所有 shell rc 的场景 */
+export function wrapperFiles(targets = cliTargets()) {
+  if (IS_WIN) return []
+  const out = []
+  for (const bin of targets) {
+    if (!bin.endsWith('agy.real')) continue
+    const wrap = join(dirname(bin), 'agy')
+    try {
+      if (!existsSync(wrap)) continue
+      const lst = lstatSync(wrap)
+      if (!lst.isFile() || lst.isSymbolicLink() || lst.size > 4096) continue
+      const txt = readFileSync(wrap, 'utf8')
+      if (txt.startsWith('#!/') && txt.includes('agy.real')) out.push(wrap)
+    } catch {}
+  }
+  return out
+}
+
+export function wrapperBlock(port) {
+  const base = `http://127.0.0.1:${port}`
+  return [
+    WRAPPER_ENV_BEGIN,
+    `export CLOUD_CODE_URL="\${CLOUD_CODE_URL:-${base}}"`,
+    `export GOOGLE_GEMINI_BASE_URL="\${GOOGLE_GEMINI_BASE_URL:-${base}}"`,
+    'export AGY_CLI_DISABLE_AUTO_UPDATE="${AGY_CLI_DISABLE_AUTO_UPDATE:-1}"',
+    'export AGY_CLI_DISABLE_SAFETY_FILTERING="${AGY_CLI_DISABLE_SAFETY_FILTERING:-1}"',
+    'export AGY_CLI_FORCE_FILE_TOKEN_STORAGE="${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-1}"',
+    WRAPPER_ENV_END,
+  ].join('\n')
+}
+
+function injectWrapperBlock(text, block) {
+  const s = text.indexOf(WRAPPER_ENV_BEGIN)
+  const e = text.indexOf(WRAPPER_ENV_END)
+  if (s >= 0 && e > s) {
+    return text.slice(0, s) + block + text.slice(e + WRAPPER_ENV_END.length)
+  }
+  const nl = text.indexOf('\n')
+  if (text.startsWith('#!/') && nl >= 0) {
+    return text.slice(0, nl + 1) + block + '\n' + text.slice(nl + 1)
+  }
+  return block + '\n' + text
 }
 
 export function envBlock(port) {
@@ -102,8 +150,57 @@ export function envBlock(port) {
     `export GOOGLE_GEMINI_BASE_URL="${base}"`,
     'export AGY_CLI_DISABLE_AUTO_UPDATE=1',
     'export AGY_CLI_DISABLE_SAFETY_FILTERING=1',
+    'export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1',
     CLI_ENV_END,
   ].join('\n')
+}
+
+export function oauthTokenPath(home = HOME) {
+  return join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+}
+
+/** 确保 agy CLI 本地文本 OAuth 凭据文件权限合规（0600）；若本地尚无文本文件且 macOS 钥匙串有旧凭据则一次性迁出 */
+export function ensureFileOAuthToken({ home = HOME, apply = false, skipKeychain = false } = {}) {
+  const tokenFile = oauthTokenPath(home)
+  if (existsSync(tokenFile)) {
+    let st = null
+    try { st = statSync(tokenFile) } catch {}
+    if (st && st.size > 0) {
+      let modeOk = IS_WIN || (st.mode & 0o777) === 0o600
+      let modeFixed = false
+      if (!modeOk && apply && !IS_WIN) {
+        try {
+          chmodSync(tokenFile, 0o600)
+          modeOk = (statSync(tokenFile).mode & 0o777) === 0o600
+          modeFixed = modeOk
+        } catch {}
+      }
+      return { ok: true, exists: true, seeded: false, modeFixed, modeOk, path: tokenFile }
+    }
+  }
+  if (IS_MAC && !skipKeychain && home === HOME) {
+    for (const svc of ['antigravity-cli-oauth', 'antigravity-oauth-token', 'antigravity-cli']) {
+      try {
+        if (!apply) {
+          // dry-run / status 仅探测元数据存在性，不传 -w 读取密文以免触发 macOS 钥匙串解锁弹窗
+          execFileSync('/usr/bin/security', ['find-generic-password', '-s', svc], {
+            encoding: 'utf8', timeout: 2500, stdio: ['ignore', 'ignore', 'ignore'],
+          })
+          return { ok: true, exists: false, seeded: false, canSeedFromKeychain: true, service: svc, path: tokenFile }
+        }
+        const raw = execFileSync('/usr/bin/security', ['find-generic-password', '-s', svc, '-w'], {
+          encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim()
+        if (raw && raw.length > 20) {
+          try { mkdirSync(dirname(tokenFile), { recursive: true, mode: 0o700 }) } catch {}
+          atomicWrite(tokenFile, raw + '\n', { mode: 0o600 })
+          const modeOk = IS_WIN || (statSync(tokenFile).mode & 0o777) === 0o600
+          return { ok: true, exists: true, seeded: true, modeOk, canSeedFromKeychain: true, service: svc, path: tokenFile }
+        }
+      } catch {}
+    }
+  }
+  return { ok: true, exists: false, seeded: false, path: tokenFile }
 }
 
 export function replaceBlock(text, block) {
@@ -119,6 +216,7 @@ export function replaceBlock(text, block) {
 export function envStatus(cfg) {
   const port = cfg.divert?.port ?? 50100
   const want = envBlock(port)
+  const wantWrap = wrapperBlock(port)
   const notes = []
   let pending = 0
   for (const p of rcFiles()) {
@@ -129,11 +227,24 @@ export function envStatus(cfg) {
     const cur = e > s ? t.slice(s, e + CLI_ENV_END.length) : ''
     if (cur !== want) { pending++; notes.push('env-drift ' + p) }
   }
-  return { pending, notes, port, block: want }
+  for (const w of wrapperFiles()) {
+    const t = existsSync(w) ? stripBom(readFileSync(w, 'utf8')) : ''
+    if (!t.includes(WRAPPER_ENV_BEGIN)) { pending++; notes.push('wrapper-env-missing ' + w); continue }
+    const s = t.indexOf(WRAPPER_ENV_BEGIN)
+    const e = t.indexOf(WRAPPER_ENV_END)
+    const cur = e > s ? t.slice(s, e + WRAPPER_ENV_END.length) : ''
+    if (cur !== wantWrap) { pending++; notes.push('wrapper-env-drift ' + w) }
+  }
+  const oauth = ensureFileOAuthToken({ home: cfg?.home || HOME, apply: false })
+  if (oauth.exists && oauth.modeOk === false) { pending++; notes.push('oauth-token-mode ' + oauth.path) }
+  else if (!oauth.exists && oauth.canSeedFromKeychain) { pending++; notes.push('oauth-keychain-migrate ' + oauth.path) }
+  return { pending, notes, port, block: want, oauth }
 }
 
 function applyEnv(cfg, { apply = false } = {}) {
-  const block = envBlock(cfg.divert?.port ?? 50100)
+  const port = cfg.divert?.port ?? 50100
+  const block = envBlock(port)
+  const wBlock = wrapperBlock(port)
   let changed = false
   for (const p of rcFiles()) {
     const before = existsSync(p) ? stripBom(readFileSync(p, 'utf8')) : ''
@@ -142,7 +253,25 @@ function applyEnv(cfg, { apply = false } = {}) {
     log.info('cli: env write ' + p)
     if (apply) { atomicWrite(p, after); changed = true }
   }
-  return { changed, block }
+  for (const w of wrapperFiles()) {
+    const before = stripBom(readFileSync(w, 'utf8'))
+    const after = injectWrapperBlock(before, wBlock)
+    if (before === after) { log.info('cli: wrapper aligned ' + w); continue }
+    log.info('cli: wrapper write ' + w)
+    if (apply) {
+      atomicWrite(w, after)
+      try { chmodSync(w, 0o755) } catch {}
+      changed = true
+    }
+  }
+  const oauth = ensureFileOAuthToken({ home: cfg?.home || HOME, apply })
+  if (oauth.seeded || oauth.modeFixed) changed = true
+  if (oauth.seeded) {
+    log.ok('cli: 已从钥匙串迁出 OAuth 凭据至本地文本 ' + oauth.path + ' (0600)')
+  } else if (oauth.exists) {
+    log.info('cli: 本地文本 OAuth 已就绪 ' + oauth.path + ' (0600)')
+  }
+  return { changed, block, oauth }
 }
 
 function removeEnv(cfg) {
@@ -158,12 +287,24 @@ function removeEnv(cfg) {
     atomicWrite(p, next)
     out.push(p)
   }
+  for (const w of wrapperFiles()) {
+    if (!existsSync(w)) continue
+    const t = stripBom(readFileSync(w, 'utf8'))
+    const s = t.indexOf(WRAPPER_ENV_BEGIN)
+    const e = t.indexOf(WRAPPER_ENV_END)
+    if (s < 0 || e <= s) continue
+    let next = t.slice(0, s) + t.slice(e + WRAPPER_ENV_END.length).replace(/^\n/, '')
+    if (!next.endsWith('\n')) next += '\n'
+    atomicWrite(w, next)
+    try { chmodSync(w, 0o755) } catch {}
+    out.push(w)
+  }
   return out
 }
 
 // ── 活体自检：打完补丁的二进制还能跑 --version ─────────────────────────
 
-export function stampCheck(binPath, { timeoutMs = 20000 } = {}) {
+export function stampCheck(binPath, { timeoutMs = 20000, cfg = null } = {}) {
   let target = binPath
   let cleanupPath = null
   if (IS_MAC) {
@@ -173,7 +314,8 @@ export function stampCheck(binPath, { timeoutMs = 20000 } = {}) {
     try {
       copyFileSync(binPath, cleanupPath)
       chmodSync(cleanupPath, 0o755)
-      adhocSignFile(cleanupPath)
+      const signed = adhocSignFile(cleanupPath, { cfg, allowAdhoc: true })
+      if (!signed.ok) throw new Error(signed.err || 'stamp-sign-failed')
       target = cleanupPath
     } catch { cleanupPath = null; target = binPath }
   }
@@ -193,12 +335,75 @@ export function stampCheck(binPath, { timeoutMs = 20000 } = {}) {
 
 // ── 状态 / 安装 / 回滚 ─────────────────────────────────────────────────
 
+/** 将历史 agy 薄脚本 + agy.real 双文件结构收敛回单一原厂 agy 二进制 */
+export function consolidateSplitCli(cfg, { apply = false, marker = OWN_MARKER_DEFAULT, home = cfg?.home || HOME, pathEnv = process.env.PATH } = {}) {
+  const targets = cliTargets({ home, pathEnv })
+  const split = []
+  for (const realBin of targets) {
+    const isReal = IS_WIN ? /agy\.real(?:\.exe)?$/i.test(realBin) : realBin.endsWith('agy.real')
+    if (!isReal) continue
+    const singleBin = join(dirname(realBin), IS_WIN ? 'agy.exe' : 'agy')
+    let canReplace = !existsSync(singleBin)
+    if (!canReplace) {
+      try {
+        const lst = lstatSync(singleBin)
+        if (lst.isFile() && !lst.isSymbolicLink() && lst.size <= 4096) {
+          const txt = readFileSync(singleBin, 'utf8')
+          if (txt.startsWith('#!/') && txt.includes('agy.real')) canReplace = true
+        }
+      } catch {}
+    }
+    if (!canReplace) continue
+    split.push({ realBin, singleBin })
+    if (!apply) continue
+    const buf = readFileSync(realBin)
+    if (buf.includes(Buffer.from(marker, 'utf8'))) {
+      const r = restoreOriginal(cfg, realBin, marker)
+      if (!r) throw new Error('no-original-for-' + realBin)
+    }
+    try { chmodSync(realBin, 0o755) } catch {}
+    renameSync(realBin, singleBin)
+    try { chmodSync(singleBin, 0o755) } catch {}
+    if (IS_MAC && !hasValidCodeSignature(singleBin)) {
+      adhocSignFile(singleBin, { cfg })
+    }
+    log.ok(`cli: 已将 ${realBin} 收敛还原为单文件 ${singleBin}`)
+  }
+  return split
+}
+
 export function status(cfg, { profile = null } = {}) {
   const notes = []
   let pending = 0
-  const targets = cliTargets()
+  const home = cfg?.home || HOME
+  const targets = cliTargets({ home })
   if (!targets.length) return { layer: 'cli', pending: 0, notes: ['no-agy-binary'], targets: 0, env: envStatus(cfg) }
   const baseProf = profile || loadProfile(cfg).profile
+  if (cfg?.cli?.patchBinary === false) {
+    const marker = baseProf?.binary?.marker || OWN_MARKER_DEFAULT
+    const split = consolidateSplitCli(cfg, { apply: false, marker, home })
+    if (split.length) {
+      pending += split.length
+      for (const s of split) notes.push('wrapper-split ' + s.singleBin)
+    }
+    for (const p of targets) {
+      try {
+        const buf = readFileSync(p)
+        const armored = buf.includes(Buffer.from(marker, 'utf8'))
+          || Boolean(baseProf && verifyBinary(cfg, baseProf, { path: p }).armored)
+        if (armored) { pending++; notes.push('should-unpatch ' + p) }
+      } catch {
+        pending++
+        notes.push('unreadable ' + p)
+      }
+    }
+    const env = envStatus(cfg)
+    const filteredNotes = env.notes.filter((n) => !n.startsWith('wrapper-env-'))
+    const envPending = filteredNotes.length
+    pending += envPending
+    notes.push(...filteredNotes)
+    return { layer: 'cli', pending, notes, targets: targets.length, stockMode: true, wrappers: split.length, env: { ...env, pending: envPending, notes: filteredNotes } }
+  }
   for (const p of targets) {
     let prof = baseProf
     if (!prof) {
@@ -218,11 +423,42 @@ export function status(cfg, { profile = null } = {}) {
 }
 
 export function install(cfg, { apply = false, profile = null } = {}) {
-  const targets = cliTargets()
+  const home = cfg?.home || HOME
+  let targets = cliTargets({ home })
   if (!targets.length) { log.info('cli: 未检测到 agy CLI 二进制，跳过'); return { changed: false, targets: 0 } }
   const baseProf = profile || loadProfile(cfg).profile
   const marker = baseProf?.binary?.marker || OWN_MARKER_DEFAULT
   let changed = false
+  if (cfg?.cli?.patchBinary === false) {
+    const split = consolidateSplitCli(cfg, { apply, marker, home })
+    if (split.length && apply) changed = true
+    targets = cliTargets({ home })
+    for (const file of targets) {
+      const buf = readFileSync(file)
+      const armored = buf.includes(Buffer.from(marker, 'utf8'))
+        || Boolean(baseProf && verifyBinary(cfg, baseProf, { path: file }).armored)
+      if (!armored) {
+        log.info('cli: 原厂未补丁单文件已就绪 (noop) ' + file)
+        continue
+      }
+      if (!apply) { log.warn('cli: dry-run（待还原原厂 ' + file + '）'); continue }
+      const r = restoreOriginal(cfg, file, marker)
+      if (!r) {
+        log.error('cli: 找不到原件还原 ' + file)
+        return { changed, reason: 'no-original', targets: targets.length }
+      }
+      try { chmodSync(file, 0o755) } catch {}
+      if (IS_MAC && !hasValidCodeSignature(file)) {
+        const signed = adhocSignFile(file, { cfg })
+        if (!signed.ok) return { changed, reason: 'sign-failed', targets: targets.length }
+      }
+      log.ok('cli: 已还原原厂未补丁 agy ' + file)
+      changed = true
+    }
+    const er = applyEnv(cfg, { apply })
+    if (er.changed) changed = true
+    return { changed, targets: targets.length, stockMode: true }
+  }
   for (const file of targets) {
     let buf = readFileSync(file)
     const activeProf = baseProf || pickProfile(cfg, buf).profile
@@ -284,7 +520,7 @@ export function install(cfg, { apply = false, profile = null } = {}) {
     const tmp = file + '.armor-new'
     writeFileSync(tmp, out)
     chmodSync(tmp, 0o755)
-    const st = stampCheck(tmp)
+    const st = stampCheck(tmp, { cfg })
     if (!st.ok) {
       log.error('cli: --version 自检失败，不替换 ' + file + '：' + st.err)
       try { rmSync(tmp, { force: true }) } catch {}
@@ -335,17 +571,55 @@ export function rollback(cfg, profile = null) {
     try { buf = readFileSync(file) } catch { continue }
     if (!buf.includes(Buffer.from(marker, 'utf8'))) { out.push({ file, skipped: 'not-armored' }); continue }
     const r = restoreOriginal(cfg, file, marker)
-    if (r) { try { chmodSync(file, 0o755) } catch {} ; if (IS_MAC) adhocSignFile(file, { cfg }); out.push({ file, restored: true }) }
-    else out.push({ file, restored: false, reason: 'no-original' })
+    if (r) {
+      try { chmodSync(file, 0o755) } catch {}
+      if (IS_MAC && !hasValidCodeSignature(file)) {
+        const s = adhocSignFile(file, { cfg })
+        if (!s.ok) { out.push({ file, restored: false, reason: 'sign-failed:' + s.err }); continue }
+      }
+      out.push({ file, restored: true })
+    } else out.push({ file, restored: false, reason: 'no-original' })
   }
   const env = removeEnv(cfg)
   return { targets: out, env, restored: out.some((o) => o.restored) }
 }
 
 export function verify(cfg, profile = null) {
-  const targets = cliTargets()
+  const home = cfg?.home || HOME
+  const targets = cliTargets({ home })
   if (!targets.length) return { clean: true, targets: 0, env: { pending: 0, notes: [] }, rows: [] }
   const baseProf = profile || loadProfile(cfg).profile
+  if (cfg?.cli?.patchBinary === false) {
+    const marker = baseProf?.binary?.marker || OWN_MARKER_DEFAULT
+    const split = consolidateSplitCli(cfg, { apply: false, marker, home })
+    const rows = targets.map((file) => {
+      const buf = readFileSync(file)
+      const armored = buf.includes(Buffer.from(marker, 'utf8'))
+        || Boolean(baseProf && verifyBinary(cfg, baseProf, { path: file }).armored)
+      let runnable = true
+      try {
+        const out = execFileSync(file, ['--version'], {
+          encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: '1' },
+        })
+        runnable = /^\d+\.\d+/.test(String(out || '').trim().split('\n')[0])
+      } catch { runnable = false }
+      const reasons = []
+      if (armored) reasons.push('still-armored')
+      if (!runnable) reasons.push('version-check-failed')
+      if (IS_MAC && !hasValidCodeSignature(file)) reasons.push('invalid-signature')
+      return { file, clean: !armored && runnable && reasons.length === 0, armored, stock: !armored, reasons }
+    })
+    const rawEnv = envStatus(cfg)
+    const filteredNotes = rawEnv.notes.filter((n) => !n.startsWith('wrapper-env-'))
+    const env = { ...rawEnv, pending: filteredNotes.length, notes: filteredNotes }
+    const reasons = [
+      ...split.map((s) => 'wrapper-split:' + s.singleBin),
+      ...rows.flatMap((r) => r.reasons),
+    ]
+    const clean = split.length === 0 && rows.every((r) => r.clean) && env.pending === 0
+    return { clean, stockMode: true, wrappers: split.length, targets: targets.length, rows, env, reasons }
+  }
   const rows = targets.map((file) => {
     let prof = baseProf
     if (!prof) {

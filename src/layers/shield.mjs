@@ -125,7 +125,6 @@ export class AccountShield {
     else if (kind === 'aux') this.counters.auxSkipped++
     else if (hits > 0) this.counters.wirePatchedMain += Number(hits) || 0
   }
-
   recordSeverity(kind, detail = '') {
     if (!kind) return { tripped: false, cooling: this.isCooling() }
     const ts = this.now()
@@ -163,7 +162,7 @@ export class AccountShield {
 
     const ev = { at: ts, model: mKey, frame: fKey, intent, lane, status, verdict, ms: Math.round(ms), attempts, egress }
     if (finishReason) ev.finishReason = String(finishReason)
-    if (tokens && (tokens.prompt || tokens.thoughts || tokens.candidates)) ev.tokens = { ...tokens }
+    if (tokens && (tokens.prompt || tokens.thoughts || tokens.candidates || tokens.cached)) ev.tokens = { ...tokens }
     this.events.unshift(ev)
     if (this.events.length > this.maxHistory) this.events.length = this.maxHistory
   }

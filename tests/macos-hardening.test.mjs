@@ -161,37 +161,85 @@ test('cliTargets：原生识别 ~/.local/bin/agy 裸大二进制，有 agy.real 
   }
 })
 
-test('resolveSignIdentity：同名双证书时解析为唯一 SHA-1，未匹配时回退 ad-hoc', () => {
+test('resolveSignIdentity：优先 Developer ID / Apple Development + Team ID，默认 fail-closed，显式 allowAdhoc 才放行', () => {
   const fakeList = [
     '  1) E230CEFF1AFC0B2CB5B1E48BAE597992C683120B "AAA Local Signing"',
     '  2) E230CEFF1AFC0B2CB5B1E48BAE597992C683120B "AAA Local Signing"',
-    '     2 valid identities found',
+    '  3) 1111111111111111111111111111111111111111 "Apple Development: Personal (KEY1111111)"',
+    '  4) 7777777777777777777777777777777777777777 "Apple Development: Created via API (KEY7777777)"',
+    '     4 valid identities found',
   ].join('\n')
+  const ouMap = {
+    '1111111111111111111111111111111111111111': 'TEAM111111',
+    '7777777777777777777777777777777777777777': 'TEAM777777',
+  }
+
+  // 1) 按 signTeamId 精准命中对应 OU 的 Apple Development 证书（即使环境里有通用自签 TCC_SIGN_IDENTITY 也不被劫持）
+  const byTeam = resolveSignIdentity({ macos: { signTeamId: 'TEAM777777' } }, {
+    env: { TCC_SIGN_IDENTITY: 'AAA Local Signing' }, listOutput: fakeList, certOuResolver: (sha1) => ouMap[sha1] || '',
+  })
+  assert.equal(byTeam.ok, true)
+  assert.equal(byTeam.isCert, true)
+  assert.equal(byTeam.identity, '7777777777777777777777777777777777777777')
+
+  const explicitOverride = resolveSignIdentity({ macos: { signTeamId: 'TEAM777777' } }, {
+    env: { AGARMOR_SIGN_IDENTITY: 'AAA Local Signing' }, listOutput: fakeList, certOuResolver: (sha1) => ouMap[sha1] || '',
+  })
+  assert.equal(explicitOverride.ok, true)
+  assert.equal(explicitOverride.identity, 'E230CEFF1AFC0B2CB5B1E48BAE597992C683120B')
+
+  // 2) 同时存在 Developer ID Application 时自动优先于 Apple Development
+  const withDevId = fakeList + '\n  5) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Developer ID Application: Example Corp (TEAM777777)"'
+  const devIdHit = resolveSignIdentity({ macos: { signTeamId: 'TEAM777777' } }, {
+    env: {}, listOutput: withDevId, certOuResolver: (sha1) => ouMap[sha1] || '',
+  })
+  assert.equal(devIdHit.ok, true)
+  assert.equal(devIdHit.identity, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')
+
+  // 3) 显式指定同名双证书时去重为唯一 SHA-1
   const hit = resolveSignIdentity(null, { env: { AMCU_SIGN_IDENTITY: 'AAA Local Signing' }, listOutput: fakeList })
+  assert.equal(hit.ok, true)
   assert.equal(hit.isCert, true)
   assert.equal(hit.identity, 'E230CEFF1AFC0B2CB5B1E48BAE597992C683120B')
-  assert.equal(hit.label, 'AAA Local Signing')
 
+  // 4) 指定不存在证书或无有效 Apple 证书时 fail-closed，不静默降级自签或 ad-hoc
   const miss = resolveSignIdentity(null, { env: { AGARMOR_SIGN_IDENTITY: 'Nonexistent Cert' }, listOutput: fakeList })
+  assert.equal(miss.ok, false)
   assert.equal(miss.isCert, false)
-  assert.equal(miss.identity, '-')
+  assert.equal(miss.identity, null)
 
-  const adhoc = resolveSignIdentity(null, { env: {}, listOutput: fakeList })
-  assert.equal(adhoc.identity, '-')
+  const selfOnly = '  1) E230CEFF1AFC0B2CB5B1E48BAE597992C683120B "AAA Local Signing"\n'
+  const closed = resolveSignIdentity(null, { env: {}, listOutput: selfOnly })
+  assert.equal(closed.ok, false)
+  assert.equal(closed.identity, null)
+
+  // 5) 显式开启 allowAdhoc 或传入 "-" 时才返回 ad-hoc
+  const adhocOptIn = resolveSignIdentity({ macos: { allowAdhoc: true } }, { env: {}, listOutput: selfOnly })
+  assert.equal(adhocOptIn.ok, true)
+  assert.equal(adhocOptIn.identity, '-')
+  assert.equal(adhocOptIn.isCert, false)
+
+  const adhocExplicit = resolveSignIdentity({ macos: { signIdentity: '-' } }, { env: {}, listOutput: selfOnly })
+  assert.equal(adhocExplicit.ok, true)
+  assert.equal(adhocExplicit.identity, '-')
 })
 
-test('adhocSignFile：存在固定本地证书时绑定 certificate leaf 而非 cdhash', { skip: !IS_MAC }, () => {
-  const id = resolveSignIdentity()
-  if (!id.isCert) return
+test('adhocSignFile：存在有效 Apple 证书时带显式 identifier 签名并通过 --verify --strict', { skip: !IS_MAC }, () => {
+  const cfg = {}
+  const id = resolveSignIdentity(cfg)
+  if (!id.ok || !id.isCert) return
   const dir = mkdtempSync(join(tmpdir(), 'agarmor-sign-'))
   try {
     const bin = join(dir, 'echo-copy')
     copyFileSync('/bin/echo', bin)
-    const r = adhocSignFile(bin)
+    const r = adhocSignFile(bin, { cfg, identifier: 'com.agarmor.test.echo' })
     assert.equal(r.ok, true)
     assert.equal(r.isCert, true)
+    assert.equal(r.identifier, 'com.agarmor.test.echo')
+    const info = execFileSync('codesign', ['-dvv', bin], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
     const dr = execFileSync('codesign', ['-dr', '-', bin], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-    assert.match(dr, /certificate leaf = H"/, '使用固定本地证书后应绑定证书叶哈希而非变动 cdhash')
+    assert.match(dr, /com\.agarmor\.test\.echo/, '必须写入显式 --identifier')
+    assert.ok(info !== undefined)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

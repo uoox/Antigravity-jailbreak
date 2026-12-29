@@ -114,6 +114,16 @@ test('layers/badge & ide：切换 watermark.enabled 时 injectBadge 与 ide.stat
     assert.equal(rOn.changed, true)
     assert.equal(badgeMatchesWatermark(rOn.override.toString('utf8'), true), true)
     assert.equal(injectBadge(openAsar(makeAsarFile(join(dir, 'on'), { mainJs: rOn.override.toString('utf8') }).asarPath), TARGET_ENTRY, { watermark: true }).changed, false)
+
+    const cfgWantOff = { ...cfgWantOn, badge: { enabled: false } }
+    const stOff = ideStatus(cfgWantOff, null)
+    assert.ok(stOff.notes.includes('badge-unwanted'), '关闭 badge.enabled 时 ide.status 必须检出 badge-unwanted：' + JSON.stringify(stOff.notes))
+    assert.ok(stOff.pending > 0)
+
+    const { asarPath: asarOld } = makeAsarFile(join(dir, 'old'), { mainJs: 'console.log(1)\n/* agarmor-badge v16 */\n' })
+    writeFileSync(asarOld + '.armor-orig', readFileSync(asarOld))
+    const stOld = ideStatus({ ...cfgWantOff, hostRoot: join(dir, 'old', 'host'), asarPath: asarOld, asarOrigPath: asarOld + '.armor-orig' }, null)
+    assert.ok(stOld.notes.includes('badge-unwanted'), '旧版角标 v16 在 badge.enabled=false 时也必须检出 badge-unwanted')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

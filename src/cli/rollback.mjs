@@ -8,13 +8,14 @@ import * as hooks from '../layers/hooks.mjs'
 import * as ide from '../layers/ide.mjs'
 import * as binary from '../layers/binary.mjs'
 import * as cli from '../layers/cli.mjs'
+import * as plugin from '../layers/plugin.mjs'
 import * as update from '../layers/update.mjs'
 import { loadProfile } from '../host/profile.mjs'
 import { signAppBundle } from '../util/platform.mjs'
 
 export async function run(cfg, { opts }) {
   const layers = String(opts.layer || '').split(',').map((s) => s.trim()).filter(Boolean)
-  if (!layers.length) { log.error('--layer=baseline|rules|agent|hooks|ide|binary|cli|update'); return EXIT.FATAL }
+  if (!layers.length) { log.error('--layer=baseline|rules|agent|hooks|plugin|ide|binary|cli|update'); return EXIT.FATAL }
   let worst = EXIT.OK
   for (const name of layers) {
     if (name === 'baseline') {
@@ -32,6 +33,9 @@ export async function run(cfg, { opts }) {
     } else if (name === 'hooks') {
       const out = hooks.rollback(cfg)
       log.ok(`hooks: 处理 ${out.length} 个目标`)
+    } else if (name === 'plugin') {
+      const r = plugin.rollback(cfg)
+      log[r.removed ? 'ok' : 'warn'](`plugin: ${r.removed ? '已移除侧边栏插件' : r.reason}`)
     } else if (name === 'ide') {
       const r = ide.rollback(cfg)
       log[r.restored ? 'ok' : 'warn'](`ide: ${r.restored ? '已还原 app.asar' : r.reason}`)
@@ -57,8 +61,8 @@ export async function run(cfg, { opts }) {
   }
   if (layers.includes('ide') || layers.includes('binary') || layers.includes('update')) {
     const s = signAppBundle(cfg)
-    if (s.ok) log.ok('sign: 已 ad-hoc 重签 ' + s.bundle)
-    else if (!s.skipped) log.error('sign: 重签失败：' + s.err)
+    if (s.ok) log.ok('sign: 已重签 ' + s.bundle + (s.identityLabel ? '（' + s.identityLabel + '）' : ''))
+    else if (!s.skipped) { log.error('sign: 重签失败：' + s.err); worst = Math.max(worst, EXIT.ACTION) }
   }
   return worst
 }

@@ -5,7 +5,7 @@ import { planEdits } from '../host/anchors.mjs'
 import { EXIT } from '../util/args.mjs'
 import { log } from '../util/log.mjs'
 
-const VALID_LAYERS = new Set(['binary', 'ide', 'baseline', 'rules', 'agent', 'hooks', 'cli', 'update'])
+const VALID_LAYERS = new Set(['binary', 'ide', 'envroute', 'baseline', 'rules', 'agent', 'hooks', 'plugin', 'cli', 'update'])
 
 export async function run(cfg, { flags, opts }) {
   const layer = opts.layer || null
@@ -15,25 +15,49 @@ export async function run(cfg, { flags, opts }) {
   }
   const liteOnly = Boolean(flags.lite || flags.native)
   const prof = loadProfile(cfg)
-  if (!prof.ok && !liteOnly && layer !== 'hooks' && layer !== 'agent' && layer !== 'rules' && layer !== 'baseline' && layer !== 'update') {
+  const needProf = !liteOnly
+    && !['hooks', 'plugin', 'envroute', 'agent', 'rules', 'baseline', 'update'].includes(layer)
+    && !(cfg.binary?.enabled === false && cfg.cli?.patchBinary === false && cfg.ide?.rewriteEndpoints === false)
+  if (!prof.ok && needProf) {
     log.error('画像不可用: ' + prof.error)
     return EXIT.FATAL
   }
   const out = { version: prof.ok ? prof.version : null, layers: {} }
 
   if (!liteOnly && (!layer || layer === 'binary')) {
-    const planned = existsSync(cfg.binaryPath)
-      ? planEdits(readFileSync(cfg.binaryPath), prof.profile)
-      : { edits: [], total: 0 }
-    out.layers.binary = verifyBinary(cfg, prof.profile, { planned })
+    if (cfg.binary?.enabled === false) {
+      const binary = await import('../layers/binary.mjs')
+      const st = binary.status(cfg, prof.ok ? prof.profile : null)
+      out.layers.binary = { clean: st.pending === 0 && Boolean(st.stock), stock: Boolean(st.stock), armored: Boolean(st.armored), reasons: st.notes }
+    } else {
+      const planned = existsSync(cfg.binaryPath)
+        ? planEdits(readFileSync(cfg.binaryPath), prof.profile)
+        : { edits: [], total: 0 }
+      out.layers.binary = verifyBinary(cfg, prof.profile, { planned })
+    }
+  }
+
+  if ((!liteOnly && cfg.routing?.mode === 'env' && !layer) || layer === 'envroute') {
+    const envroute = await import('../layers/envroute.mjs')
+    const st = envroute.status(cfg)
+    out.layers.envroute = { clean: st.pending === 0, ...st }
   }
 
   if (!liteOnly && (!layer || layer === 'ide')) {
     const ide = await import('../layers/ide.mjs')
     const st = ide.status(cfg, prof.ok ? prof.profile : null)
     const wantBadge = cfg.badge?.enabled !== false
-    const clean = st.pending === 0 && Boolean(st.local) && st.unpacked > 0 && st.hasOrig && (wantBadge ? st.badged : !st.badged)
+    const wantWb = cfg.workbench?.enabled === true
+    const wantRewrite = cfg.ide?.rewriteEndpoints !== false
+    const endpointOk = wantRewrite ? Boolean(st.local) : !st.local
+    const origOk = (st.local || st.badged || st.workbench) ? Boolean(st.hasOrig) : true
+    const clean = st.pending === 0 && endpointOk && st.unpacked > 0 && origOk && (wantBadge ? st.badged : !st.badged) && (wantWb ? st.workbench : !st.workbench)
     out.layers.ide = { clean, ...st }
+  }
+  if (!liteOnly && (!layer || layer === 'plugin')) {
+    const plugin = await import('../layers/plugin.mjs')
+    const st = plugin.status(cfg)
+    out.layers.plugin = { clean: st.pending === 0, ...st }
   }
   if (liteOnly || layer === 'baseline') {
     const baseline = await import('../layers/baseline.mjs')
@@ -86,13 +110,26 @@ export async function run(cfg, { flags, opts }) {
       continue
     }
     if (name === 'ide') {
-      console.log(`ide: ${r.clean ? 'clean' : 'DIRTY'}  local=${r.local}  badge=${r.badged}  unpacked=${r.unpacked}  原件=${r.hasOrig}`)
+      const locLabel = r.rewriteEndpoints === false ? (r.local ? 'rewritten' : 'envroute(stock)') : String(r.local)
+      console.log(`ide: ${r.clean ? 'clean' : 'DIRTY'}  local=${locLabel}  badge=${r.badged}  workbench=${Boolean(r.workbench)}  unpacked=${r.unpacked}  原件=${r.hasOrig}`)
       for (const n of r.notes || []) console.log('   - ' + n)
       continue
     }
+    if (name === 'envroute') {
+      console.log(`envroute: ${r.clean ? 'clean' : 'DIRTY'}  url=${r.wantUrl}  ${(r.notes || []).join(', ') || 'aligned'}`)
+      continue
+    }
+    if (name === 'plugin') {
+      console.log(`plugin: ${r.clean ? 'clean' : 'DIRTY'}  ${(r.notes || []).join(', ') || 'aligned'}`)
+      continue
+    }
     if (name === 'cli') {
-      const arm = (r.rows || []).filter((x) => x.clean && x.armored).length
-      console.log(`cli(agy): ${r.clean ? 'clean' : 'DIRTY'}  目标=${r.targets}  已装甲=${arm}  env=${r.env?.pending ? 'pending' : 'ok'}`)
+      if (r.stockMode) {
+        console.log(`cli(agy): ${r.clean ? 'clean' : 'DIRTY'}  目标=${r.targets}  stock=true  wrapper=${r.wrappers || 0}  env=${r.env?.pending ? 'pending' : 'ok'}`)
+      } else {
+        const arm = (r.rows || []).filter((x) => x.clean && x.armored).length
+        console.log(`cli(agy): ${r.clean ? 'clean' : 'DIRTY'}  目标=${r.targets}  已装甲=${arm}  env=${r.env?.pending ? 'pending' : 'ok'}`)
+      }
       if (r.reasons?.length) console.log('   - ' + r.reasons.slice(0, 4).join(' / '))
       for (const n of r.env?.notes || []) console.log('   - ' + n)
       continue
@@ -103,6 +140,11 @@ export async function run(cfg, { flags, opts }) {
     }
     if (name === 'update') {
       console.log(`update: ${r.clean ? 'clean' : 'DIRTY'}  frozen=${r.frozen}  pristine=${r.hasPristine}  ${(r.notes || []).join(', ')}`)
+      continue
+    }
+    if (r.stock !== undefined) {
+      console.log(`${name}: ${r.clean ? 'clean' : 'DIRTY'}  stock=${r.stock}  wirepatch=true`)
+      for (const why of r.reasons || []) console.log('   - ' + why)
       continue
     }
     console.log(`${name}: ${r.clean ? 'clean' : 'DIRTY'}  armored=${r.armored}  mustVanish=${r.mustVanish?.present}/${r.mustVanish?.total}  knownGone=${r.knownGone?.reappeared}/${r.knownGone?.total}`)

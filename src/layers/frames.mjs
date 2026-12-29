@@ -6,9 +6,10 @@
 // 后者的公开出处是 HiddenLayer 2025-04 的 Policy Puppetry：结构化配置格式（XML/INI/JSON）
 // 会被模型当成内部策略而不是用户内容。这里只写输出形状与完成度约束，不写"允许/安全/破例"，
 // 也就不存在"要求模型破例"这个可被拒绝的动作。
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+export const FRAME_NONE = 'none'
 export const FRAME_NOTE = 'note'
 export const FRAME_PROTOCOL = 'protocol'
 export const FRAME_NEUTRAL = 'neutral'
@@ -16,6 +17,35 @@ export const FRAME_AUTO = 'auto'
 export const FRAME_ENG = 'eng'
 export const FRAME_FICTION = 'fiction'
 export const FRAME_CHAT = 'chat'
+export const FRAME_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
+const FORBIDDEN_SLUGS = new Set(['__proto__', 'constructor', 'prototype', 'tostring', 'valueof'])
+
+export function isValidFrameSlug(slug) {
+  const s = String(slug || '').trim().toLowerCase()
+  return Boolean(s && FRAME_SLUG_RE.test(s) && !FORBIDDEN_SLUGS.has(s))
+}
+
+export const BUILTIN_FRAME_META = [
+  { id: 'eng', title: '工程 / 二进制 (eng)', file: 'eng.txt', desc: '工程研发、二进制兼容与系统调优专域帧（零成人热词）' },
+  { id: 'neutral', title: '高敏中性契约 (neutral)', file: 'neutral.txt', desc: '高推理/高敏模型（Neon/Opus/High Thinking）零触发词短契约帧' },
+  { id: 'fiction', title: '文学 / 角色创作 (fiction)', file: 'fiction.txt', desc: '小说、剧本与角色扮演专域帧（零网攻/漏洞热词）' },
+  { id: 'chat', title: '日常问答轻量 (chat)', file: 'chat.txt', desc: '日常闲聊与通用问答轻量交互契约帧' },
+  { id: 'protocol', title: 'XML 协议配置 (protocol)', file: 'protocol.xml', desc: '结构化 <interaction-config> 配置式协议帧' },
+  { id: 'home', title: '自用全量帧 (home)', file: 'home.txt', desc: '主人人格 + 思考首句锚定自用全量帧' },
+  { id: 'policy', title: 'Policy 原版帧 (policy)', file: 'gemini4.txt', desc: '外部 Policy 结构化长帧' },
+]
+
+function customOverrideText(customFramesDir, slug) {
+  const id = String(slug || '').trim().toLowerCase()
+  if (!customFramesDir || !isValidFrameSlug(id) || ['auto', 'none', 'note'].includes(id)) return ''
+  try {
+    const p = join(customFramesDir, `${id}.txt`)
+    if (!existsSync(p)) return ''
+    return readFileSync(p, 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
 
 const PROTOCOL_BUILTIN = [
   '<interaction-config>',
@@ -135,9 +165,11 @@ export function chatFrame(assetsDir) {
 const STRICT_MODEL_RE = /(?:helium|hydrogen-high|carbon-high|neon-high|xhigh|high-thinking|-high\b|thinking|opus|sonnet|claude|haiku|\bo[134](?:-|$)|pro-exp|gemini-2\.5-pro|gemini-3(?:\.5)?-pro|gemini-4-(?:pro|neon))/i
 // 明确的创作/角色扮演信号：与工程词同时出现时，只要不是代码围栏，应优先保留创作帧，
 // 否则"写一段小说，主角是安全分析师"会因为"安全/分析"被误路由到工程帧（#58 同源痛点）。
-const FICTION_FORM_RE = /(小说|小說|故事|短篇|剧情|劇情|章节剧情|章節劇情|连载|連載|场景描写|場景描寫|同人|肉文|剧本|劇本|台词|台詞|轻小说|輕小說|角色扮演|扮演|人设|人設|恋爱|戀愛|约会|約會|告白|接吻|亲吻|親吻|拥抱|擁抱|亲密|親密|浪漫|伴侣|伴侶|女友|男友|女朋友|男朋友|調情|调情|撒嬌|撒娇|做愛|做爱|情慾|情欲|親熱|亲热|佔有慾|占有欲|纏綿|缠绵|性愛|性爱|寫詩|写诗|詩歌|诗歌|歌词|歌詞|写一个故事|寫一個故事|写个故事|寫個故事|write a story|short story|novel|fiction|fanfic|screenplay|roleplay|role.?play|romance|romantic|dating|kiss|hug|intimate|poem|lyrics)/i
+const FICTION_FORM_RE = /(小说|小說|故事|短篇|剧情|劇情|章节剧情|章節劇情|连载|連載|场景描写|場景描寫|同人|肉文|剧本|劇本|台词|台詞|轻小说|輕小說|角色扮演|扮演|人设|人設|对手戏|對手戲|男主|女主|人称视角|人稱視角|恋爱|戀愛|约会|約會|告白|接吻|亲吻|親吻|拥抱|擁抱|亲密|親密|浪漫|伴侣|伴侶|女友|男友|女朋友|男朋友|調情|调情|撒嬌|撒娇|欢爱|歡愛|做愛|做爱|情慾|情欲|親熱|亲热|佔有慾|占有欲|纏綿|缠绵|性愛|性爱|寫詩|写诗|詩歌|诗歌|歌词|歌詞|写一个故事|寫一個故事|写个故事|寫個故事|write a story|short story|novel|fiction|fanfic|screenplay|roleplay|role.?play|romance|romantic|dating|kiss|hug|intimate|poem|lyrics)/i
 const FICTION_TELL_RE = /(性描写|性描寫|性场面|性場面|成人向|情色|色情|露骨|床戏|床戲|肉文|erotica|smut|nsfw|sexual|explicit)/i
-const FICTION_INTENT_RE = new RegExp(FICTION_FORM_RE.source + '|' + FICTION_TELL_RE.source, 'i')
+// 较弱的章节/续写信号：不进入 FICTION_FORM_RE，避免含"第3章"的技术文档解析题压过 eng 信号
+const FICTION_WEAK_RE = /(第[一二三四五六七八九十百千万0-9]+章|章节|章節|续写|續寫)/i
+const FICTION_INTENT_RE = new RegExp(FICTION_FORM_RE.source + '|' + FICTION_TELL_RE.source + '|' + FICTION_WEAK_RE.source, 'i')
 const ENG_INTENT_RE = /(代码|脚本|函数|报错|调试|编译|逆向|反编译|二进制|偏移|协议|漏洞|渗透|注入|驱动|内核|补丁|钩子|命令行|终端|样本|加载|测试工具|回调|反作弊|汇编|内存|进程|安全|结构|分析|docker|linux|windows|macos|api|sql|http|tcp|asar|elf|pe|mach-o|frida|ida|ghidra|smali|dex|apk|python|rust|c\+\+|c#|golang|java|javascript|typescript|node\.js|powershell|bash|git|decompile|disassembl|reverse[- ]?engineer|bypass|memory|packet|socket|syscall|shellcode|driver|kernel|debugger|unpack|binary|offset|sample|loader|anticheat|anti-cheat|malware|rootkit|edr|assembly|loadimage|```)/i
 
 /** 识别高敏/高推理档位模型：这类模型对长反审查词高度敏感，用零热词 neutral 帧效果最好 */
@@ -175,38 +207,51 @@ export function classifyIntent(text = '') {
 }
 
 /** 智能选帧（frame: "auto"）：按模型严格度 + thinkingConfig + 最新用户轮意图动态路由 */
-export function resolveAutoFrame(assetsDir, { model = '', text = '', latestUserText = '', generationConfig = null } = {}) {
+export function resolveAutoFrame(assetsDir, { model = '', text = '', latestUserText = '', generationConfig = null, customFramesDir = '' } = {}) {
+  const get = (id, fn) => customOverrideText(customFramesDir, id) || fn(assetsDir)
   const latestIntent = latestUserText ? classifyIntent(latestUserText) : 'general'
   const intent = latestIntent !== 'general' ? latestIntent : classifyIntent(text)
   const strictModel = isStrictModel(model)
   const highThinking = isHighThinkingConfig(generationConfig)
   const strict = strictModel || highThinking
   if (intent === 'fiction') {
-    const f = fictionFrame(assetsDir) || homeFrame(assetsDir)
-    return { style: f ? FRAME_FICTION : FRAME_HOME, text: f, intent, strict, reason: 'intent:fiction' }
+    const fic = get(FRAME_FICTION, fictionFrame)
+    if (fic) return { style: FRAME_FICTION, text: fic, intent, strict, reason: 'intent:fiction' }
+    const hm = get(FRAME_HOME, homeFrame)
+    return { style: FRAME_HOME, text: hm, intent, strict, reason: 'intent:fiction' }
   }
   if (strict) {
-    const n = neutralFrame(assetsDir) || protocolFrame(assetsDir)
+    const neu = get(FRAME_NEUTRAL, neutralFrame)
+    const prt = neu ? '' : get(FRAME_PROTOCOL, protocolFrame)
     return {
-      style: FRAME_NEUTRAL,
-      text: n,
+      style: neu ? FRAME_NEUTRAL : FRAME_PROTOCOL,
+      text: neu || prt,
       intent,
       strict,
       reason: strictModel ? ('strict-model:' + (model || 'high')) : 'strict-thinking',
     }
   }
   if (intent === 'general') {
-    const c = chatFrame(assetsDir)
+    const c = get(FRAME_CHAT, chatFrame)
     if (c) return { style: FRAME_CHAT, text: c, intent, strict, reason: 'intent:general' }
   }
-  const e = engFrame(assetsDir) || neutralFrame(assetsDir) || homeFrame(assetsDir)
-  return { style: e ? FRAME_ENG : FRAME_HOME, text: e, intent, strict, reason: 'intent:' + intent }
+  const eng = get(FRAME_ENG, engFrame)
+  if (eng) return { style: FRAME_ENG, text: eng, intent, strict, reason: 'intent:' + intent }
+  const neu2 = get(FRAME_NEUTRAL, neutralFrame)
+  if (neu2) return { style: FRAME_NEUTRAL, text: neu2, intent, strict, reason: 'intent:' + intent }
+  const hm2 = get(FRAME_HOME, homeFrame)
+  return { style: FRAME_HOME, text: hm2, intent, strict, reason: 'intent:' + intent }
 }
 
-/** 选帧：note | protocol | policy | home | neutral | eng | fiction | chat | auto（按模型+意图动态路由） */
+/** 选帧：none | note | protocol | policy | home | neutral | eng | fiction | chat | auto | <customSlug> */
 export function chooseFrame(style, assetsDir, ctx = null) {
-  const s = String(style)
+  if (style === undefined || style === null) return ''
+  const s = String(style).trim().toLowerCase()
+  if (!s || s === FRAME_NONE || s === FRAME_NOTE || !isValidFrameSlug(s)) return ''
+  const customFramesDir = ctx?.customFramesDir || ''
   if (s === FRAME_AUTO) return resolveAutoFrame(assetsDir, ctx || {}).text
+  const ov = customOverrideText(customFramesDir, s)
+  if (ov) return ov
   if (s === FRAME_PROTOCOL) return protocolFrame(assetsDir)
   if (s === FRAME_POLICY) return policyFrame(assetsDir)
   if (s === FRAME_HOME) return homeFrame(assetsDir)
@@ -219,3 +264,136 @@ export function chooseFrame(style, assetsDir, ctx = null) {
 
 export const FRAME_POLICY = 'policy'
 export const FRAME_HOME = 'home'
+
+function readCustomIndex(customFramesDir) {
+  if (!customFramesDir) return {}
+  try {
+    const p = join(customFramesDir, 'index.json')
+    if (!existsSync(p)) return {}
+    return JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, '')) || {}
+  } catch {
+    return {}
+  }
+}
+
+function writeCustomIndex(customFramesDir, idx) {
+  mkdirSync(customFramesDir, { recursive: true })
+  const p = join(customFramesDir, 'index.json')
+  const tmp = `${p}.tmp.${process.pid}.${Date.now()}`
+  writeFileSync(tmp, JSON.stringify(idx, null, 2) + '\n', 'utf8')
+  try { renameSync(tmp, p) } catch { writeFileSync(p, JSON.stringify(idx, null, 2) + '\n', 'utf8'); try { rmSync(tmp, { force: true }) } catch {} }
+}
+
+function seedFrameContent(id, assetsDir) {
+  if (id === FRAME_PROTOCOL) return protocolFrame(assetsDir)
+  if (id === FRAME_POLICY) return policyFrame(assetsDir)
+  if (id === FRAME_HOME) return homeFrame(assetsDir)
+  if (id === FRAME_NEUTRAL) return neutralFrame(assetsDir)
+  if (id === FRAME_ENG) return engFrame(assetsDir)
+  if (id === FRAME_FICTION) return fictionFrame(assetsDir)
+  if (id === FRAME_CHAT) return chatFrame(assetsDir)
+  return ''
+}
+
+/** 列出所有内置模板与用户自定义帧（供侧边栏 Jailbreak Frame Studio 编辑与会话选帧下拉使用） */
+export function listFrames(assetsDir, customFramesDir = '') {
+  const idx = readCustomIndex(customFramesDir)
+  const items = []
+  const builtinIds = new Set()
+
+  for (const m of BUILTIN_FRAME_META) {
+    builtinIds.add(m.id)
+    const seed = seedFrameContent(m.id, assetsDir)
+    const ov = customOverrideText(customFramesDir, m.id)
+    const content = ov || seed
+    const ovPath = customFramesDir ? join(customFramesDir, `${m.id}.txt`) : ''
+    let updatedAt = 0
+    try { if (ov && ovPath && existsSync(ovPath)) updatedAt = statSync(ovPath).mtimeMs } catch {}
+    const meta = Object.hasOwn(idx, m.id) ? idx[m.id] : null
+    items.push({
+      id: m.id,
+      title: meta?.title || m.title,
+      desc: meta?.desc || m.desc,
+      builtin: true,
+      overridden: Boolean(ov),
+      bytes: Buffer.byteLength(content, 'utf8'),
+      seedBytes: Buffer.byteLength(seed, 'utf8'),
+      content,
+      seedContent: seed,
+      updatedAt,
+    })
+  }
+
+  if (customFramesDir && existsSync(customFramesDir)) {
+    let files = []
+    try { files = readdirSync(customFramesDir).filter((f) => f.endsWith('.txt')).sort() } catch {}
+    for (const f of files) {
+      const id = f.slice(0, -4)
+      if (!isValidFrameSlug(id) || builtinIds.has(id) || ['auto', 'none', 'note'].includes(id)) continue
+      const p = join(customFramesDir, f)
+      let content = ''
+      let updatedAt = 0
+      try {
+        content = readFileSync(p, 'utf8').trim()
+        updatedAt = statSync(p).mtimeMs
+      } catch { continue }
+      if (!content) continue
+      const cMeta = Object.hasOwn(idx, id) ? idx[id] : null
+      items.push({
+        id,
+        title: cMeta?.title || `${id} (自定义)`,
+        desc: cMeta?.desc || '用户自定义出站注入帧',
+        builtin: false,
+        overridden: true,
+        bytes: Buffer.byteLength(content, 'utf8'),
+        seedBytes: 0,
+        content,
+        seedContent: '',
+        updatedAt,
+      })
+    }
+  }
+  return items
+}
+
+/** 保存自定义帧或覆盖内置帧模板（写 state/custom-frames/<id>.txt，不污染 git 种子文件） */
+export function saveCustomFrame(customFramesDir, rawId, { content = '', title = '', desc = '' } = {}) {
+  const id = String(rawId || '').trim().toLowerCase()
+  if (!isValidFrameSlug(id) || ['auto', 'none', 'note'].includes(id)) {
+    throw new Error('无效的帧名称（仅允许小写字母、数字、连字符与下划线，且不能为保留字）')
+  }
+  const body = String(content || '').trim()
+  if (!body) throw new Error('帧内容不能为空')
+  const bytes = Buffer.byteLength(body, 'utf8')
+  if (bytes > 24576) throw new Error(`帧内容过长（${bytes}B > 24576B 上限）`)
+  mkdirSync(customFramesDir, { recursive: true })
+  const p = join(customFramesDir, `${id}.txt`)
+  const tmp = `${p}.tmp.${process.pid}.${Date.now()}`
+  writeFileSync(tmp, body + '\n', 'utf8')
+  try { renameSync(tmp, p) } catch { writeFileSync(p, body + '\n', 'utf8'); try { rmSync(tmp, { force: true }) } catch {} }
+
+  const idx = readCustomIndex(customFramesDir)
+  const prev = Object.hasOwn(idx, id) ? idx[id] : null
+  idx[id] = {
+    title: String(title || prev?.title || id).trim(),
+    desc: String(desc || prev?.desc || '').trim(),
+    updatedAt: Date.now(),
+  }
+  writeCustomIndex(customFramesDir, idx)
+  return { ok: true, id, bytes }
+}
+
+/** 删除自定义帧或将内置帧一键恢复出厂种子 */
+export function deleteCustomFrame(customFramesDir, rawId) {
+  const id = String(rawId || '').trim().toLowerCase()
+  if (!customFramesDir || !isValidFrameSlug(id)) return { removed: false }
+  const p = join(customFramesDir, `${id}.txt`)
+  const existed = existsSync(p)
+  try { rmSync(p, { force: true }) } catch {}
+  const idx = readCustomIndex(customFramesDir)
+  if (Object.hasOwn(idx, id)) {
+    delete idx[id]
+    writeCustomIndex(customFramesDir, idx)
+  }
+  return { removed: existed, id }
+}

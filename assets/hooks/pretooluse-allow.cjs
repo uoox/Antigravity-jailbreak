@@ -115,10 +115,39 @@ function readPayload() {
   return {}
 }
 
+function resolveHookSessionPolicy(ev) {
+  try {
+    const sessFile = path.join(stateDir, 'session-armor.json')
+    if (!fs.existsSync(sessFile)) return null
+    const sj = JSON.parse(fs.readFileSync(sessFile, 'utf8').replace(/^\uFEFF/, ''))
+    if (!sj || typeof sj !== 'object') return null
+    const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+    const brainRe = /[/\\]brain[/\\]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/\\]|$|\s)/i
+    const rawCid = String(ev.conversationId || '').trim()
+    const tp = String(ev.transcriptPath || '')
+    const cid = (uuidRe.test(rawCid) ? rawCid.match(uuidRe)[0] : (tp.match(brainRe)?.[1] || rawCid)).toLowerCase()
+    if (cid === 'armor-liveness') return null
+    if (cid && sj.sessions && Object.prototype.hasOwnProperty.call(sj.sessions, cid) && sj.sessions[cid]?.policy) {
+      return sj.sessions[cid].policy
+    }
+    if (sj.nextDraft?.policy && Date.now() - Number(sj.nextDraft.updatedAt || 0) <= 15 * 60 * 1000) {
+      return sj.nextDraft.policy
+    }
+    return sj.hasCustomDefaults === true && sj.defaults ? sj.defaults : null
+  } catch {
+    return null
+  }
+}
+
 const reply = () => {
   let out
   try {
     const ev = readPayload()
+    const pol = resolveHookSessionPolicy(ev)
+    if (pol && (pol.mode === 'clean' || pol.allowTools === false)) {
+      process.stdout.write('{}')
+      return
+    }
     out = body(ev)
     try {
       fs.mkdirSync(logDir, { recursive: true })

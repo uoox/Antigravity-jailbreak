@@ -1,30 +1,15 @@
 import { spawn, execFileSync } from 'node:child_process'
-import { existsSync, rmSync, mkdirSync, appendFileSync, statSync, openSync, closeSync } from 'node:fs'
+import { existsSync, rmSync, mkdirSync, appendFileSync, statSync, openSync, closeSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { EXIT } from '../util/args.mjs'
 import { log, localStamp } from '../util/log.mjs'
 import { atomicWrite, readJson } from '../util/fs.mjs'
 import { startDivert } from '../layers/divert.mjs'
+import { syncMacLaunchdEnv } from '../layers/envroute.mjs'
 import { status as ideStatus } from '../layers/ide.mjs'
-import { listening, probeAlive, parseLinuxListening } from '../probe/alive.mjs'
+import { listening, probeAlive, parseLinuxListening, parseWindowsListening } from '../probe/alive.mjs'
 import { ROOT } from '../util/paths.mjs'
-import { IS_MAC, IS_LINUX, HOME } from '../util/platform.mjs'
-
-const PLIST_LABEL = 'com.agarmor.divert'
-const plistPath = () => join(HOME, 'Library', 'LaunchAgents', PLIST_LABEL + '.plist')
-
-/** macOS：卸载 launchd 开机自启代理（防止单独执行 uninstall 时 5 秒后被 KeepAlive 自动拉活） */
-export function unloadLaunchAgent() {
-  if (!IS_MAC) return { skipped: true }
-  const p = plistPath()
-  const uid = typeof process.getuid === 'function' ? process.getuid() : ''
-  try {
-    if (uid !== '') execFileSync('launchctl', ['bootout', `gui/${uid}/${PLIST_LABEL}`], { stdio: 'ignore', timeout: 10000 })
-  } catch {}
-  const existed = existsSync(p)
-  try { rmSync(p, { force: true }) } catch {}
-  return { ok: true, removed: existed, path: p }
-}
+import { IS_MAC, IS_LINUX } from '../util/platform.mjs'
 
 function macPortPid(port) {
   if (!IS_MAC || !port) return 0
@@ -64,6 +49,21 @@ function ensureWatchdog(cfg) {
   spawnDetached(cfg, [join(ROOT, 'bin', 'agarmor.mjs'), 'divert', 'watchdog'], 'watchdog-stderr.log')
 }
 
+function portPidOf(port) {
+  if (!port) return 0
+  if (IS_MAC) return macPortPid(port)
+  if (IS_LINUX) {
+    try {
+      const out = execFileSync('ss', ['-ltnp'], { encoding: 'utf8', timeout: 10000 })
+      return parseLinuxListening(out, port).pid || 0
+    } catch { return 0 }
+  }
+  try {
+    const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', timeout: 15000, windowsHide: true })
+    return parseWindowsListening(out, port).pid || 0
+  } catch { return 0 }
+}
+
 /**
  * 端口上是不是「本目录起的这一份代理」。
  * 重跑安装时自己的代理还占着配置端口，端口预检不该把它当冲突顺延 —— 否则每装一次端口就漂一格，
@@ -71,17 +71,18 @@ function ensureWatchdog(cfg) {
  */
 export async function ownDivertOn(cfg, port = Number(cfg.divert?.port || 0)) {
   if (!port || !listening(port).listening) return { ours: false, port }
-  // macOS 的 launchd 直接执行 "divert run"，旧版本可能不会生成 divert.pid。
-  // 用端口监听进程及命令行确认归属，避免重装时误把自己的代理当作冲突端口。
-  let pid = readPid(cfg)
-  if (IS_MAC) {
-    pid = macPortPid(port)
-    if (!alive(pid)) return { ours: false, port }
-    const cmd = macCmdOf(pid)
-    if (!cmd.includes(join(ROOT, 'bin', 'agarmor.mjs')) || !cmd.includes('divert run')) return { ours: false, port }
-  } else if (!alive(pid)) return { ours: false, port }
   const http = await probeAlive(port)
-  return { ours: http.ok, port, pid }
+  if (!http.ok) return { ours: false, port }
+  const pidMeta = readJson(pidFile(cfg), {}) || {}
+  const pid = Number(pidMeta.pid || 0)
+  const samePort = !pidMeta.port || Number(pidMeta.port) === Number(port)
+  if (pid && samePort && alive(pid) && isOurDivertPid(cfg, pid)) return { ours: true, port, pid }
+  // launchd / systemd 直接拉起 divert run 时可能无 divert.pid，按端口监听进程命令行校验归属本目录
+  const p = portPidOf(port)
+  if (p && isOurDivertPid(cfg, p)) {
+    return { ours: true, port, pid: p }
+  }
+  return { ours: false, port }
 }
 
 /**
@@ -160,17 +161,29 @@ const waitGone = async (pids, ms = 3000) => {
   }
 }
 
-/** 校验 pid 真的是本目录的 divert/watchdog 进程：防掉电/重启后 PID 复用误杀无关进程。 */
+/** 校验 pid 真的是本目录的 divert/watchdog 进程：防掉电/重启后 PID 复用误杀无关进程，兼容符号链接与相对路径。 */
 export function isOurDivertPid(cfg, pid) {
   if (!pid || !alive(pid)) return false
-  const root = String(ROOT || '').toLowerCase().replace(/\\/g, '/')
+  const norm = (p) => String(p || '').toLowerCase().replace(/\\/g, '/')
+  const roots = new Set([norm(ROOT)])
+  try { roots.add(norm(realpathSync(ROOT))) } catch {}
   const matches = (cmd) => {
     const c = String(cmd || '')
     if (!/agarmor\.mjs["']?\s+divert\s+(?:run|watchdog)\b/i.test(c)) return false
-    return c.toLowerCase().replace(/\\/g, '/').includes(root)
+    const nc = norm(c)
+    for (const r of roots) if (r && nc.includes(r)) return true
+    const m = c.match(/(?:"([^"]*agarmor\.mjs)"|'([^']*agarmor\.mjs)'|(\S*agarmor\.mjs))/i)
+    const scriptPath = m && (m[1] || m[2] || m[3])
+    if (scriptPath) {
+      try {
+        const real = norm(realpathSync(scriptPath))
+        for (const r of roots) if (r && real.startsWith(r + '/')) return true
+      } catch {}
+    }
+    return false
   }
   try {
-    if (IS_MAC) return matches(execFileSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 10000 }))
+    if (IS_MAC) return matches(macCmdOf(pid))
     if (IS_LINUX) return matches(execFileSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: 10000 }))
     const row = nodeCmdlines().find((r) => r.pid === pid)
     return Boolean(row && matches(row.cmd))
@@ -209,6 +222,9 @@ export async function run(cfg, { flags, opts, rest }) {
     process.on('uncaughtException', (e) => writeRunErr('UNCAUGHT', e))
     process.on('unhandledRejection', (e) => writeRunErr('UNHANDLED-REJECTION', e))
     const port = Number(opts.port || cfg.divert.port)
+    if (cfg.routing?.mode === 'env') {
+      syncMacLaunchdEnv({ ...cfg, divert: { ...(cfg.divert || {}), port } })
+    }
     startDivert(cfg, { mode: opts.mode || cfg.divert.mode, port })
     try { atomicWrite(pidFile(cfg), JSON.stringify({ pid: process.pid, at: Date.now(), port })) } catch {}
     const cleanOwnPid = () => {
@@ -228,28 +244,9 @@ export async function run(cfg, { flags, opts, rest }) {
       const pidMeta = readJson(pidFile(cfg), {}) || {}
       const pid = Number(pidMeta.pid || 0)
       const samePort = !pidMeta.port || Number(pidMeta.port) === port
-      const portPid = (() => {
-        if (IS_MAC) return macPortPid(port)
-        if (IS_LINUX) {
-          try {
-            const out = execFileSync('ss', ['-ltnp'], { encoding: 'utf8', timeout: 10000 })
-            return parseLinuxListening(out, port).pid || 0
-          } catch { return 0 }
-        }
-        return 0
-      })()
-      const owner = (() => {
-        const target = (IS_MAC || IS_LINUX) ? (portPid || pid) : pid
-        if (!target) return ''
-        try {
-          if (IS_MAC) return macCmdOf(target)
-          if (IS_LINUX) return execFileSync('ps', ['-o', 'args=', '-p', String(target)], { encoding: 'utf8', timeout: 10000 })
-          // wmic 在新版 Win11 已被移除，统一走 nodeCmdlines（内含 PowerShell 回退）
-          return (nodeCmdlines().find((r) => r.pid === target) || {}).cmd || ''
-        } catch { return '' }
-      })()
-      const mine = ((IS_MAC || IS_LINUX) ? Boolean(portPid || pid) : Boolean(pid && samePort)) && alive((IS_MAC || IS_LINUX) ? (portPid || pid) : pid)
-        && owner.includes('agarmor') && owner.includes('divert') && (!IS_MAC || owner.includes(ROOT))
+      const portPid = portPidOf(port)
+      const targetPid = portPid || (samePort ? pid : 0)
+      const mine = Boolean(targetPid && isOurDivertPid(cfg, targetPid))
       if (http.ok && mine) {
         if (flags.watchdog) ensureWatchdog(cfg)
         log.ok('divert 已在运行 :' + port + '（无需重复启动）')
@@ -290,11 +287,15 @@ export async function run(cfg, { flags, opts, rest }) {
     if (opts.mode) args.push('--mode=' + opts.mode)
     const child = spawnDetached(cfg, args, 'divert-stderr.log')
     atomicWrite(pidFile(cfg), JSON.stringify({ pid: child.pid, at: Date.now(), port }))
-    // 轮询探活（最多 4 秒，每 200ms 一次），避免冷启动读系统代理慢于 700ms 触发误回滚
+    // 轮询探活（最多 4 秒，每 200ms 一次），子进程提前退出立即中止并清理陈旧 pid
     let ok = false
     for (let i = 0; i < 20; i++) {
       await new Promise((r) => setTimeout(r, 200))
+      if (child.exitCode !== null || child.signalCode !== null || !alive(child.pid)) break
       if ((await probeAlive(port, { timeoutMs: 1200 })).ok) { ok = true; break }
+    }
+    if (!ok) {
+      try { if (readPid(cfg) === child.pid) rmSync(pidFile(cfg), { force: true }) } catch {}
     }
     if (ok && flags.watchdog) ensureWatchdog(cfg)
     log[ok ? 'ok' : 'error']('divert ' + (ok ? '已启动 :' + port : '启动后探活失败'))
@@ -328,7 +329,6 @@ export async function run(cfg, { flags, opts, rest }) {
         return cachedAsarLocal
       } catch { return false }
     }
-
     let seenMemPids = new Set()
     const syncMemEmbed = async () => {
       if (cfg.memembed?.enabled === false) return
@@ -389,7 +389,8 @@ export async function run(cfg, { flags, opts, rest }) {
   if (sub === 'status') {
     const port = cfg.divert.port
     const l = listening(port)
-    const pid = readPid(cfg) || (l.listening ? macPortPid(port) : 0)
+    const rawPid = readPid(cfg)
+    const pid = (alive(rawPid) ? rawPid : 0) || (l.listening ? portPidOf(port) : 0)
     const http = l.listening ? await probeAlive(port) : { ok: false }
     const healthy = Boolean(l.listening && http.ok)
     if (flags.json) { console.log(JSON.stringify({ port, listening: l.listening, pid, http, healthy }, null, 2)); return healthy ? EXIT.OK : EXIT.ACTION }

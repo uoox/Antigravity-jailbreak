@@ -39,23 +39,23 @@ test('填白：四条靶子全清，长度不变，两侧内容保留', () => {
   assert.ok(s.includes('TAIL'))
 })
 
-test('改名：template__ → disabled__，等长', () => {
+test('改名：不再误伤 template__system_prompts__（保留高效读代码与质量指令）', () => {
   const buf = fixture()
   const { edits } = renameEdits(buf)
-  assert.equal(edits.length, 1)
-  assert.equal(RENAME_TARGETS[0].from.length, RENAME_TARGETS[0].to.length)
+  assert.equal(edits.length, 0)
+  assert.equal(RENAME_TARGETS.length, 0)
   const { out } = applyEdits(buf, edits)
   assert.equal(out.length, buf.length)
-  assert.ok(out.toString('utf8').includes('disabled__system_prompts__'))
+  assert.ok(out.toString('utf8').includes('template__system_prompts__'))
 })
 
-test('体检：清完报 clean，原件报不干净', () => {
+test('体检：四条安全句清完即报 clean（无需停用 system_prompts 模板），原件报不干净', () => {
   const buf = fixture()
   assert.equal(scanGuidelines(buf).clean, false)
   const { out } = applyEdits(buf, [...guidelineEdits(buf).edits, ...renameEdits(buf).edits])
   const st = scanGuidelines(out)
   assert.equal(st.clean, true)
-  assert.equal(st.templatesLeft, 0)
+  assert.equal(st.templatesLeft, 1)
 })
 
 test('回滚表：逐条记区间，能按表回填', () => {

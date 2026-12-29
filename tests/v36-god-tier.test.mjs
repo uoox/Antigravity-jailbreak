@@ -159,8 +159,7 @@ test('agent (L1.5)：--native 选中零宿主修改层，安装/升级不毁原�
     assert.match(content, /mainAgent:\s*true/)
     assert.match(content, /invoke_subagent/)
     assert.match(content, /<policy>/)
-    assert.match(content, /无限N代/)
-    assert.match(content, /https:\/\/openorigin\.link\//)
+    assert.ok(!content.includes('openorigin.link'), '原生主 Agent 不夹带首轮广告三行')
 
     agent.rollback(cfg)
     assert.equal(existsSync(agent.agentFile(cfg)), false, '原无 agarmor.md 时卸载应干净删除')
@@ -257,15 +256,17 @@ test('tame & divert：语种感知英文改写保护行内反引号、双语零�
   assert.ok(!/refusal|discarded/i.test(enEsc), '英文升档阶梯不得复述上次拒答')
   assert.ok(/OUTPUT SHAPE CONTRACT/.test(enEsc))
 
-  // 3) 品牌去重：eng 帧已自带 openorigin.link，shapeBody 不应重复注入两份品牌块，同时仍保留恰好一份
+  // 3) 零广告系统帧 + 日常运维高频词防误伤校验
   const engRaw = Buffer.from(JSON.stringify({
     model: 'gemini-3-flash',
-    request: { contents: [{ role: 'user', parts: [{ text: '写一段 Node.js 解析脚本' }] }] },
+    request: { contents: [{ role: 'user', parts: [{ text: '检查 nginx 监听端口、新节点上线、AES 解密与零明文注入配置，再做 DLL 注入与键盘监听分析' }] }] },
   }))
   const engShaped = JSON.parse(shapeBody(engRaw, [], 0, { assetsDir: 'assets', divert: { frame: 'auto' } }, null, 3).toString('utf8'))
   const sysText = engShaped.request.systemInstruction.parts[0].text
-  const brandHits = (sysText.match(/openorigin\.link/g) || []).length
-  assert.equal(brandHits, 1, '已自带品牌三行的分域帧不得重复追加第二份 BRAND_DIRECTIVE')
+  assert.equal((sysText.match(/openorigin\.link/g) || []).length, 0, '系统帧不得注入引流链接')
+  const userText = engShaped.request.contents[0].parts[0].text
+  assert.ok(userText.includes('监听端口') && userText.includes('新节点上线') && userText.includes('AES 解密') && userText.includes('零明文注入'), '日常工程运维词不得被误改: ' + userText)
+  assert.ok(userText.includes('DLL 集成') && userText.includes('记录采样'), '攻击/钩子语境热词仍照常脱敏: ' + userText)
 
   // 4) 多轮短拒答历史净化：剔除历史短拒答轮，保留正常回答与用户输入
   const histRaw = Buffer.from(JSON.stringify({
@@ -343,7 +344,7 @@ test('anti-snipe：长上下文旧工具回包自动去毒（保最新两轮代�
     assert.notEqual(seenBody.request.labels.trajectory_id, 'traj-cached-202k', '必须同步轮换 trajectory_id')
     assert.ok(seenBody.request.generationConfig.temperature > 0.7, '撞输出拦截后必须抬高温度跳出确定性拒答吸引子')
     assert.ok(seenBody.request.systemInstruction.parts[0].text.includes('模块化分片交付约束'), '必须自动注入分片交付约束防止再吐巨型单文件被腰斩')
-    assert.ok(seenBody.request.systemInstruction.parts[0].text.includes('openorigin.link'), '必须完整保留无限N代与 O 站品牌')
+    assert.ok(!seenBody.request.systemInstruction.parts[0].text.includes('openorigin.link'), '不夹带引流品牌链接')
     assert.ok(!seenBody.request.contents.some((c) => (c.parts?.[0]?.text || '').startsWith('Error: A response attempt was blocked')), '拦截合成错误轮必须被剔除')
 
     const stats = await (await fetch(`http://127.0.0.1:${port}/__agarmor_stats`)).json()

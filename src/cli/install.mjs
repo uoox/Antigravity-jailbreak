@@ -22,20 +22,29 @@ import { probeAlive } from '../probe/alive.mjs'
 
 export const LAYERS = { baseline, rules, agent, hooks, plugin, envroute, ide, binary, cli, update }
 
-export function parseLayers(opts, flags = {}) {
+export function parseLayers(opts, flags = {}, cfg = null) {
   if (flags['zero-patch']) return ['baseline', 'rules', 'hooks', 'plugin', 'envroute']
   if (flags.native) return ['baseline', 'rules', 'agent', 'hooks']
   if (flags.lite) return ['baseline', 'rules', 'hooks']
-  if (!opts.layer) return ['baseline', 'rules', 'hooks', 'ide', 'binary', 'cli', 'update']
+  if (!opts.layer) {
+    const base = ['baseline', 'rules', 'hooks', 'plugin']
+    if (cfg?.routing?.mode === 'env') base.push('envroute')
+    base.push('ide', 'binary', 'cli', 'update')
+    return base
+  }
   const want = String(opts.layer).split(',').map((s) => s.trim()).filter(Boolean)
   for (const w of want) if (!LAYERS[w]) throw new Error('未知层: ' + w + '（可用：' + Object.keys(LAYERS).join('/') + '）')
   return want
 }
 
 export function run(cfg, { flags, opts }) {
-  const layers = parseLayers(opts, flags)
+  const layers = parseLayers(opts, flags, cfg)
   const workspaces = opts.workspaces ? String(opts.workspaces).split(',').filter(Boolean) : []
-  const needsHostProfile = layers.some((l) => ['ide', 'binary', 'cli'].includes(l))
+  const needsHostProfile = layers.some((l) => (
+    (l === 'ide' && cfg?.ide?.rewriteEndpoints !== false)
+    || (l === 'binary' && cfg?.binary?.enabled !== false)
+    || (l === 'cli' && cfg?.cli?.patchBinary !== false)
+  ))
   const prof = needsHostProfile
     ? loadProfile(cfg, null, { autoAdapt: Boolean(flags.apply), saveAdapted: Boolean(flags.apply) })
     : { ok: false, version: null, profile: null }
@@ -135,7 +144,7 @@ function installLayers(cfg, { flags, layers, workspaces, prof, pending, worst, r
 
   if (flags.apply && bundleChanged) {
     const s = signAppBundle(cfg)
-    if (s.ok) log.ok('sign: 已 ad-hoc 重签 ' + s.bundle)
+    if (s.ok) log.ok('sign: 已重签 ' + s.bundle + (s.identityLabel ? '（' + s.identityLabel + '）' : ''))
     else if (!s.skipped) { log.error('sign: 重签失败（应用将无法启动）：' + s.err); worst = Math.max(worst, EXIT.ACTION) }
   }
 

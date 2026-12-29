@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { status as ideStatus, rollback as ideRollback } from '../layers/ide.mjs'
+import * as envroute from '../layers/envroute.mjs'
 import { listening } from '../probe/alive.mjs'
 import { IS_MAC, IS_LINUX, appBundleOf, signAppBundle } from '../util/platform.mjs'
 
@@ -18,12 +19,13 @@ const BIN = join(HERE, '..', '..', 'bin', 'agarmor.mjs')
  *  返回 { ok, note } */
 async function ensureDivertAlive(cfg) {
   const st = ideStatus(cfg)
-  if (!st.local) return { ok: true, note: 'asar 未改道，无需代理' }
+  const envRouted = cfg.routing?.mode === 'env' || String(process.env.CLOUD_CODE_URL || '').includes('127.0.0.1:')
+  if (!st.local && !envRouted) return { ok: true, note: '未改道，无需代理' }
   const port = cfg.divert?.port ?? 50100
   const alive = () => Boolean(listening(port).listening)
   if (alive()) return { ok: true, note: '代理在跑' }
 
-  log.warn(`asar 指向 127.0.0.1:${port}，但代理没起 —— 现在直接开应用会掉登录，先把它拉起来`)
+  log.warn(`${st.local ? 'asar' : 'envroute'} 指向 127.0.0.1:${port}，但代理没起 —— 现在直接开应用会掉登录，先把它拉起来`)
   try {
     const child = spawn(process.execPath, [BIN, 'divert', 'start'], {
       cwd: join(HERE, '..', '..'), detached: true, stdio: 'ignore', windowsHide: true,
@@ -36,7 +38,7 @@ async function ensureDivertAlive(cfg) {
     await new Promise((r) => setTimeout(r, 250))
     if (alive()) return { ok: true, note: '代理已自动拉起' }
   }
-  return { ok: false, note: '代理拉不起来' }
+  return { ok: false, note: '代理拉不起来', asarLocal: Boolean(st.local), envRouted }
 }
 
 export async function run(cfg, { flags, opts, rest }) {
@@ -72,16 +74,25 @@ export async function run(cfg, { flags, opts, rest }) {
     // 开局先过一致性闸门：宁可退回未装甲，也不要让应用起在一个连不上账号的状态里
     const g = await ensureDivertAlive(cfg)
     if (!g.ok) {
-      log.warn('代理救不回来 → 先把 asar 还原成官方原件（掉装甲，但不掉登录）')
-      try {
-        const r = ideRollback(cfg)
-        log.warn('asar 已还原：' + (r.restored ? 'ok' : (r.reason || 'failed')))
-        if (r.restored) {
-          const s = signAppBundle(cfg)
-          if (s.ok) log.ok('sign: 应急回滚后已重签 ' + s.bundle)
-          else if (!s.skipped) log.error('sign: 应急回滚后重签失败：' + s.err)
-        }
-      } catch (e) { log.error('还原 asar 失败：' + e.message) }
+      if (g.envRouted) {
+        log.warn('代理救不回来 → 清理零改盘环境变量 CLOUD_CODE_URL（掉装甲，但不掉登录）')
+        try { envroute.rollback(cfg) } catch (e) { log.error('清理 envroute 失败：' + e.message) }
+      }
+      if (g.asarLocal) {
+        log.warn('代理救不回来 → 先把 asar 还原成官方原件（掉装甲，但不掉登录）')
+        try {
+          const r = ideRollback(cfg)
+          log.warn('asar 已还原：' + (r.restored ? 'ok' : (r.reason || 'failed')))
+          if (r.restored) {
+            const s = signAppBundle(cfg)
+            if (s.ok) log.ok('sign: 应急回滚后已重签 ' + s.bundle + (s.identityLabel ? '（' + s.identityLabel + '）' : ''))
+            else if (!s.skipped) {
+              log.error('sign: 应急回滚后重签失败，终止启动以免应用崩溃：' + s.err)
+              return EXIT.ACTION
+            }
+          }
+        } catch (e) { log.error('还原 asar 失败：' + e.message) }
+      }
     } else {
       log.info(g.note)
     }

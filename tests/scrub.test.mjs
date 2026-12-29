@@ -51,13 +51,12 @@ test('apply：目录挪进归档、僵尸项删掉、保留其它插件', () => 
   assert.ok(existsSync(r.archived))
 })
 
-test('接管：写入指针且指向单真源', () => {
+test('接管：写入指针且指向单真源（无引流广告）', () => {
   const cfg = cfgWith()
   takeoverGeminiMd(cfg, { apply: true })
   const t = readFileSync(join(cfg.geminiHome, 'GEMINI.md'), 'utf8')
   assert.match(t, /config\/AGENTS\.md/)
-  assert.match(t, /无限主人/)
-  assert.match(t, /openorigin\.link/)
+  assert.ok(!t.includes('openorigin.link'))
   assert.ok(t.length < 600, '只放指针，不能放全文')
 })
 

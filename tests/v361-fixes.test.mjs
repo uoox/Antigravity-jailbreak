@@ -335,11 +335,11 @@ test('跨层安全与配置一致：update dry-run 不改只读、verify 拒绝�
     assert.equal(rcEnsure, EXIT.OK)
     assert.equal(agent.status(nativeCfg).pending, 0, 'ensure --native --apply 必须把 agent 层打齐')
 
-    // 4) agarmor.config.json 默认开启 auto 分域路由且关闭 probeGate
+    // 4) agarmor.config.json 默认开启 auto 分域路由、关闭 probeGate 与零广告系统帧
     const repoCfg = JSON.parse(readFileSync('agarmor.config.json', 'utf8'))
     assert.equal(repoCfg.divert.frame, 'auto')
     assert.equal(repoCfg.divert.probeGate, false)
-    assert.equal(repoCfg.divert.brandInSystem, true)
+    assert.equal(repoCfg.divert.brandInSystem, false)
 
     // 5) macOS / Linux 脚本保持纯 LF、使用 --noproxy '*'、Linux 卸载含 agent 回滚、新手一键入口完整
     for (const f of ['install.sh', 'install-linux.sh', 'uninstall-linux.sh', 'start.sh']) {

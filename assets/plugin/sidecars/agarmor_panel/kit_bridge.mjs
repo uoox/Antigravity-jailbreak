@@ -13,9 +13,15 @@ export const AGENTS_MD_PATH = join(GEMINI_HOME, 'config', 'AGENTS.md');
 export const HOOKS_JSON_PATH = join(GEMINI_HOME, 'config', 'hooks.json');
 export const ARMOR_RULE_MARKER = '<!-- agarmor v1 -->';
 const BADGE_MARK = '/* agarmor-badge v17 */';
+const WB_MARK = '/* agarmor-workbench v1 */';
 
 const ALLOWED_MODES = new Set(['inject', 'guard', 'passthrough']);
-const ALLOWED_FRAMES = new Set(['home', 'auto', 'policy', 'eng', 'fiction', 'neutral', 'protocol', 'note']);
+const FRAME_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const BAD_FRAME_SLUGS = new Set(['__proto__', 'constructor', 'prototype', 'tostring', 'valueof']);
+const isAllowedFrame = (f) => {
+  const s = String(f || '').trim().toLowerCase();
+  return Boolean(s && FRAME_SLUG_RE.test(s) && !BAD_FRAME_SLUGS.has(s));
+};
 
 function readJsonSafe(filePath, fallback = null) {
   try {
@@ -30,16 +36,26 @@ export function resolveKitDir() {
   if (process.env.AGARMOR_KIT_DIR && existsSync(join(process.env.AGARMOR_KIT_DIR, 'agarmor.config.json'))) {
     return process.env.AGARMOR_KIT_DIR;
   }
-  const ptr = readJsonSafe(join(HERE, 'kit.json'), null);
-  if (ptr?.kitDir && existsSync(join(ptr.kitDir, 'agarmor.config.json'))) {
-    return ptr.kitDir;
+  const candidates = [
+    join(HERE, 'kit.json'),
+    join(HERE, '..', '..', 'sidecars', 'agarmor_panel', 'kit.json'),
+  ];
+  for (const c of candidates) {
+    const ptr = readJsonSafe(c, null);
+    if (ptr?.kitDir && existsSync(join(ptr.kitDir, 'agarmor.config.json'))) {
+      return ptr.kitDir;
+    }
+  }
+  const repoRootCandidate = join(HERE, '..', '..', '..', '..');
+  if (existsSync(join(repoRootCandidate, 'agarmor.config.json'))) {
+    return repoRootCandidate;
   }
   try {
     const raw = readFileSync(HOOKS_JSON_PATH, 'utf8').replace(/^\uFEFF/, '');
     const m = raw.match(/(?:node|\S+node(?:\.exe)?)\s+([^"]+?)[\\/]+state[\\/]+hooks[\\/]+sessionstart-lock\.cjs/i);
     if (m && m[1] && existsSync(join(m[1], 'agarmor.config.json'))) return m[1];
   } catch {}
-  return ptr?.kitDir || '';
+  return readJsonSafe(candidates[0], null)?.kitDir || '';
 }
 
 function atomicWriteUtf8(filePath, text) {
@@ -179,9 +195,10 @@ export async function applySettingsPatch(patch = {}) {
     next.divert.mode = patch.mode;
     controlPatch.mode = patch.mode;
   }
-  if (typeof patch.frame === 'string' && ALLOWED_FRAMES.has(patch.frame)) {
-    next.divert.frame = patch.frame;
-    controlPatch.frame = patch.frame;
+  if (typeof patch.frame === 'string' && isAllowedFrame(patch.frame)) {
+    const nf = patch.frame.trim().toLowerCase();
+    next.divert.frame = nf;
+    controlPatch.frame = nf;
   }
   if (typeof patch.reframeEnabled === 'boolean') {
     next.divert.reframeEnabled = patch.reframeEnabled;
@@ -212,7 +229,7 @@ export async function applySettingsPatch(patch = {}) {
 
   atomicWriteUtf8(cfgPath, JSON.stringify(next, null, 2) + '\n');
 
-  if (typeof patch.enabled === 'boolean') {
+  if (typeof patch.enabled === 'boolean' && next.rules?.enabled !== false) {
     syncRulesFile(kitDir, patch.enabled);
   }
 
@@ -242,18 +259,19 @@ function hostResourceCandidates(relWin, relMac, relLinux) {
   return [join(process.env.LOCALAPPDATA || '', 'Programs', 'antigravity', 'resources', relWin)];
 }
 
-let asarCache = { path: '', key: '', badged: null, asarLocal: null };
+let asarCache = { path: '', key: '', badged: null, workbench: null, asarLocal: null };
 function inspectAsarState() {
   const asarPath = hostResourceCandidates('app.asar', 'app.asar', 'app.asar').find((p) => p && existsSync(p));
-  if (!asarPath) return { found: false, badged: null, asarLocal: null, path: '' };
+  if (!asarPath) return { found: false, badged: null, workbench: null, asarLocal: null, path: '' };
   try {
     const st = statSync(asarPath);
     const key = `${st.mtimeMs}:${st.size}`;
     if (asarCache.path === asarPath && asarCache.key === key) {
-      return { found: true, badged: asarCache.badged, asarLocal: asarCache.asarLocal, path: asarPath };
+      return { found: true, badged: asarCache.badged, workbench: asarCache.workbench, asarLocal: asarCache.asarLocal, path: asarPath };
     }
     const buf = readFileSync(asarPath);
     let badged = null;
+    let workbench = null;
     let asarLocal = null;
     if (buf.length > 16 && buf.readUInt32LE(0) === 4) {
       const headerSize = buf.readUInt32LE(4);
@@ -264,6 +282,7 @@ function inspectAsarState() {
         const start = 8 + headerSize + Number(mainNode.offset);
         const text = buf.subarray(start, start + Number(mainNode.size)).toString('utf8');
         badged = text.includes(BADGE_MARK) || text.includes('agarmor-badge-style');
+        workbench = text.includes(WB_MARK);
       }
       const lsNode = header?.files?.dist?.files?.['lsDefaults.js'];
       if (lsNode && !lsNode.unpacked) {
@@ -272,10 +291,10 @@ function inspectAsarState() {
         asarLocal = text.includes('127.0.0.1:');
       }
     }
-    asarCache = { path: asarPath, key, badged, asarLocal };
-    return { found: true, badged, asarLocal, path: asarPath };
+    asarCache = { path: asarPath, key, badged, workbench, asarLocal };
+    return { found: true, badged, workbench, asarLocal, path: asarPath };
   } catch {
-    return { found: true, badged: null, asarLocal: null, path: asarPath };
+    return { found: true, badged: null, workbench: null, asarLocal: null, path: asarPath };
   }
 }
 
@@ -332,13 +351,25 @@ async function inspectHostSignatureAndEnv() {
     }
   }
   if (process.platform === 'darwin') {
+    let launchUrl = process.env.CLOUD_CODE_URL || '';
+    if (!launchUrl) {
+      try {
+        const { stdout: lu } = await execFileAsync('launchctl', ['getenv', 'CLOUD_CODE_URL'], { timeout: 3000, encoding: 'utf8' });
+        launchUrl = String(lu || '').trim();
+      } catch {}
+    }
     try {
       await execFileAsync('codesign', ['--verify', '--strict', lsBin], { timeout: 5000, encoding: 'utf8' });
-      sigCache = { key, at: now, lsStatus: 'Valid', userCloudCodeUrl: process.env.CLOUD_CODE_URL || '' };
-      return { lsStatus: 'Valid', userCloudCodeUrl: sigCache.userCloudCodeUrl };
+      let label = 'Valid';
+      try {
+        const { stderr: dv } = await execFileAsync('codesign', ['-dvv', lsBin], { timeout: 4000, encoding: 'utf8' });
+        if (String(dv || '').includes('Developer ID Application: Google LLC')) label = 'Valid (Google LLC)';
+      } catch {}
+      sigCache = { key, at: now, lsStatus: label, userCloudCodeUrl: launchUrl };
+      return { lsStatus: label, userCloudCodeUrl: launchUrl };
     } catch {
-      sigCache = { key, at: now, lsStatus: 'Invalid', userCloudCodeUrl: process.env.CLOUD_CODE_URL || '' };
-      return { lsStatus: 'Invalid', userCloudCodeUrl: sigCache.userCloudCodeUrl };
+      sigCache = { key, at: now, lsStatus: 'Invalid', userCloudCodeUrl: launchUrl };
+      return { lsStatus: 'Invalid', userCloudCodeUrl: launchUrl };
     }
   }
   return { lsStatus: 'N/A', userCloudCodeUrl: process.env.CLOUD_CODE_URL || '' };
@@ -371,7 +402,7 @@ export async function readSnapshot(kitDir = resolveKitDir()) {
 
   const effectiveUpdateFrozen = updateInfo.found ? Boolean(updateInfo.frozen) : normalized.updateFrozen;
   const asarOriginal = asarInfo.found && asarInfo.asarLocal === false && asarInfo.badged === false;
-  const lsValid = hostSig.lsStatus === 'Valid' || hostSig.lsStatus === 'N/A';
+  const lsValid = String(hostSig.lsStatus || '').startsWith('Valid') || hostSig.lsStatus === 'N/A';
   const envRouted = Boolean(hostSig.userCloudCodeUrl && hostSig.userCloudCodeUrl.includes('127.0.0.1:'));
   const zeroPatchActive = lsValid && asarOriginal && !effectiveUpdateFrozen && envRouted;
 
@@ -388,6 +419,7 @@ export async function readSnapshot(kitDir = resolveKitDir()) {
       lsValid,
       asarOriginal,
       asarLocal: asarInfo.asarLocal,
+      workbench: asarInfo.workbench,
       updateFrozen: effectiveUpdateFrozen,
       cloudCodeUrl: hostSig.userCloudCodeUrl,
       envRouted,

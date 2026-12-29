@@ -1,6 +1,6 @@
 // status / doctor / verify 的报告渲染。红灯只增不减，最后统一判整体。
 import { existsSync, readFileSync } from 'node:fs'
-import { loadProfile, hostIdentity, shapeGate } from '../host/profile.mjs'
+import { loadProfile, hostIdentity, shapeGate, OWN_MARKER_DEFAULT } from '../host/profile.mjs'
 import { openAsar } from '../host/asar/read.mjs'
 import { locateDefaultsModule, constantsOf } from '../host/asar/rewrite.mjs'
 import { readEntry } from '../host/asar/read.mjs'
@@ -11,8 +11,11 @@ import * as baseline from '../layers/baseline.mjs'
 import * as rules from '../layers/rules.mjs'
 import * as agent from '../layers/agent.mjs'
 import * as cli from '../layers/cli.mjs'
+import * as plugin from '../layers/plugin.mjs'
+import * as envroute from '../layers/envroute.mjs'
 import { status as updateStatus } from '../layers/update.mjs'
 import { MARK as BADGE_MARK } from '../layers/badge.mjs'
+import { hasWorkbench } from '../layers/workbench.mjs'
 import { processRunning } from '../probe/alive.mjs'
 import { listening } from '../probe/alive.mjs'
 import { detectByok, byokNote } from '../probe/byok.mjs'
@@ -42,6 +45,10 @@ export const RED_LABEL = {
   hookDead: '钩子跑不起来（2.39 起是静默放行，等于没有）',
   baselinePending: 'L0 基线未对齐',
   rulesPending: 'L1 规则未对齐',
+  pluginPending: '左侧栏 Jailbreak 插件未对齐',
+  envroutePending: '原生 CLOUD_CODE_URL 环境变量改道未对齐',
+  binaryShouldUnpatch: '配置为原厂零二进制补丁但 language_server 仍含补丁',
+  workbenchDrift: '工作台 UI 增强（横线轮次导航 / 胶囊）未对齐',
   cliPending: 'agy CLI 层未对齐',
 }
 
@@ -55,22 +62,31 @@ export function collectStatus(cfg) {
   if (!existsSync(cfg.binaryPath || '')) red('binary-missing')
 
   const prof = loadProfile(cfg)
+  const needsBinaryProfile = cfg.binary?.enabled !== false || cfg.cli?.patchBinary !== false
   out.profile = { version: prof.version || info.version, present: prof.ok, error: prof.error }
-  if (!prof.ok) red('no-profile', prof.error)
+  if (!prof.ok && needsBinaryProfile) red('no-profile', prof.error)
 
-  if (prof.ok && existsSync(cfg.binaryPath)) {
-    const buf = readFileSync(cfg.binaryPath)
-    const g = shapeGate(cfg, prof.profile, buf)
-    out.layers.binary = {
-      shape: g.shape,
-      armored: g.armored,
-      residual: g.pending,
-      total: g.total,
-      coverage: g.total ? g.pending / g.total : 0,
-    }
-    for (const p of g.problems) {
-      const [code, detail] = p.split(':')
-      red(code, detail || '')
+  if (existsSync(cfg.binaryPath)) {
+    if (cfg.binary?.enabled === false) {
+      const buf = readFileSync(cfg.binaryPath)
+      const marker = prof.profile?.binary?.marker || OWN_MARKER_DEFAULT
+      const armored = buf.includes(Buffer.from(marker, 'utf8')) || Boolean(prof.ok && shapeGate(cfg, prof.profile, buf).armored)
+      out.layers.binary = { shape: armored ? 'armored' : 'stock', armored, stock: !armored, enabled: false }
+      if (armored) red('binaryShouldUnpatch')
+    } else if (prof.ok) {
+      const buf = readFileSync(cfg.binaryPath)
+      const g = shapeGate(cfg, prof.profile, buf)
+      out.layers.binary = {
+        shape: g.shape,
+        armored: g.armored,
+        residual: g.pending,
+        total: g.total,
+        coverage: g.total ? g.pending / g.total : 0,
+      }
+      for (const p of g.problems) {
+        const [code, detail] = p.split(':')
+        red(code, detail || '')
+      }
     }
   }
 
@@ -84,16 +100,20 @@ export function collectStatus(cfg) {
       const wantBase = `http://127.0.0.1:${cfg.divert?.port ?? 50100}`
       const localAnyPort = consts.length > 0 && consts.every((c) => c.includes('127.0.0.1:'))
       const localExact = consts.length > 0 && consts.every((c) => c.includes(wantBase))
+      const mainTxt = readEntry(asar, '/dist/main.js')?.toString('utf8') || ''
+      const wbOk = hasWorkbench(mainTxt, { port: cfg.divert?.port ?? 50100 })
       out.layers.ide = {
         unpacked: asar.unpacked.length,
         defaults: loc.ok ? loc.path : loc.why,
         local: localExact,
         portDrift: localAnyPort && !localExact,
-        badged: (readEntry(asar, '/dist/main.js')?.toString('utf8') || '').includes(BADGE_MARK),
+        badged: mainTxt.includes(BADGE_MARK),
+        workbench: wbOk,
         origBackup: existsSync(cfg.asarOrigPath || ''),
       }
       if (!loc.ok) red(loc.why === 'defaults-module-ambiguous' ? 'defaultsAmbiguous' : 'defaultsMissing', String(loc.hits?.length ?? ''))
       if (localAnyPort && !localExact) red('portDrift', `asar=${consts.join('|')} != ${wantBase}`)
+      if (cfg.workbench?.enabled === true && !wbOk) red('workbenchDrift', 'missing-or-stale')
     } catch (e) { red('defaultsMissing', e.message) }
   }
 
@@ -118,14 +138,14 @@ export function collectStatus(cfg) {
 
   const stamp = readStamp(cfg)
   out.layers.stamp = stamp && Object.keys(stamp.layers || {}).length ? { at: stamp.at, layers: Object.keys(stamp.layers) } : null
-  if (out.layers.stamp && prof.ok && out.layers.binary && !out.layers.binary.armored) red('stampDrift')
+  if (cfg.binary?.enabled !== false && out.layers.stamp && prof.ok && out.layers.binary && !out.layers.binary.armored) red('stampDrift')
 
   const coat = remainingMs(cfg)
   if (coat > 0) red('cooling', Math.ceil(coat / 1000) + 's')
 
-  // 致命组合：asar 已指向本地但代理没起 —— IDE 会报账号错误
-  if (out.layers.ide?.local && !listening(cfg.divert?.port ?? 50100).listening) {
-    red('divertDown', 'asar 指向 127.0.0.1:' + (cfg.divert?.port ?? 50100) + ' 但代理没起')
+  // 致命组合：asar 或 envroute 已指向本地但代理没起 —— IDE 会报账号错误
+  if ((out.layers.ide?.local || cfg.routing?.mode === 'env') && !listening(cfg.divert?.port ?? 50100).listening) {
+    red('divertDown', '路由指向 127.0.0.1:' + (cfg.divert?.port ?? 50100) + ' 但代理没起')
   }
 
   out.processes = { app: processRunning('Antigravity.exe').running, ls: processRunning('language_server.exe').running }
@@ -137,6 +157,12 @@ export function collectStatus(cfg) {
   try { out.layers.agent = agent.status(cfg) } catch { out.layers.agent = { pending: 0, notes: ['missing'] } }
   if (out.layers.baseline.pending) red('baselinePending', (out.layers.baseline.notes || []).join(','))
   if (out.layers.rules.pending) red('rulesPending', (out.layers.rules.notes || []).join(','))
+  try { out.layers.plugin = plugin.status(cfg) } catch { out.layers.plugin = { pending: 0, notes: ['error'] } }
+  if (out.layers.plugin.pending) red('pluginPending', (out.layers.plugin.notes || []).slice(0, 2).join(','))
+  if (cfg.routing?.mode === 'env') {
+    try { out.layers.envroute = envroute.status(cfg) } catch (e) { out.layers.envroute = { pending: 1, notes: ['error:' + e.message] } }
+    if (out.layers.envroute.pending) red('envroutePending', (out.layers.envroute.notes || []).slice(0, 2).join(','))
+  }
   // L6 agy CLI 层
   try { out.layers.cli = cli.status(cfg, {}) } catch (e) { out.layers.cli = { pending: 1, notes: ['error:' + e.message], targets: 0 } }
   if (out.layers.cli.pending) red('cliPending', (out.layers.cli.notes || []).slice(0, 2).join(','))
@@ -166,9 +192,15 @@ export function statusLines(s) {
   L.push(`宿主      ${s.host.root || '(未找到)'}  版本=${s.host.version || '?'}`)
   L.push(`画像      ${s.profile.present ? '已加载 ' + s.profile.version : '缺失 (' + s.profile.error + ')'}`)
   const b = s.layers.binary
-  L.push(`binary    ${b ? (b.armored ? 'ARMORED' : 'not armored') + `  ${b.shape}  可覆盖锚点=${b.residual}/${b.total}` : '(未检查)'}`)
+  L.push(`binary    ${b ? (b.enabled === false ? (b.stock ? 'stock (原厂零补丁 · wirepatch 在途)' : 'ARMORED (待还原原厂)') : (b.armored ? 'ARMORED' : 'not armored') + `  ${b.shape}  可覆盖锚点=${b.residual}/${b.total}`) : '(未检查)'}`)
+  if (s.layers.envroute) {
+    L.push(`envroute  ${s.layers.envroute.pending ? 'pending ' + s.layers.envroute.notes.join(',') : 'aligned -> ' + s.layers.envroute.wantUrl}`)
+  }
   const i = s.layers.ide
-  L.push(`ide(asar) ${i ? `${i.local ? 'PATCHED -> 127.0.0.1' : 'original'}  角标=${i.badged ? '有' : '无'}  unpacked=${i.unpacked}  原件=${i.origBackup ? '有' : '无'}` : '(未检查)'}`)
+  L.push(`ide(asar) ${i ? `${i.local ? 'PATCHED -> 127.0.0.1' : 'original'}  工作台增强=${i.workbench ? '有' : '无'}  角标=${i.badged ? '有' : '无'}  unpacked=${i.unpacked}  原件=${i.origBackup ? '有' : '无'}` : '(未检查)'}`)
+  if (s.layers.plugin && !s.layers.plugin.notes?.includes('no-assets')) {
+    L.push(`plugin    ${s.layers.plugin.pending ? 'pending ' + s.layers.plugin.notes.join(',') : 'aligned (左侧栏 Jailbreak)'}`)
+  }
   const h = s.layers.hooks
   L.push(`hooks     ${h.exists ? 'present' : 'missing'}${h.bom ? ' WITH BOM (broken!)' : ''}  我方键=${h.ours}/5  脚本漂移=${h.drift}`)
   L.push(`更新器    ${s.layers.update?.frozen ? '已冻结' : '未冻结'}${s.layers.update?.hasPristine ? '（有出厂快照）' : ''}`)

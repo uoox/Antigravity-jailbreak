@@ -25,13 +25,13 @@ function existingMode(p) {
   try { return statSync(p).mode & 0o777 } catch { return null }
 }
 
-/** 原子写：临时文件 + rename（同目录，避免跨卷；穿透软链并保留原文件权限） */
-export function atomicWrite(p, data) {
+/** 原子写：临时文件 + rename（同目录，避免跨卷；穿透软链并保留原文件权限或指定 mode） */
+export function atomicWrite(p, data, { mode: explicitMode = null } = {}) {
   const dst = resolveTarget(p)
   ensureDir(dirname(dst))
-  const mode = existingMode(dst)
+  const mode = explicitMode !== null ? explicitMode : existingMode(dst)
   const tmp = tmpPathFor(dst)
-  writeFileSync(tmp, data)
+  writeFileSync(tmp, data, explicitMode !== null ? { mode: explicitMode } : undefined)
   if (mode !== null) { try { chmodSync(tmp, mode) } catch {} }
   try { renameSync(tmp, dst) } catch (e) { try { rmSync(tmp, { force: true }) } catch {} ; throw e }
   return dst

@@ -35,10 +35,11 @@ export const GUIDELINE_TARGETS = [
   },
 ]
 
-/** 改名目标：把官方 system prompt 模板停用（等长） */
-export const RENAME_TARGETS = [
-  { label: 'disable_system_prompts', from: 'template__system_prompts__', to: 'disabled__system_prompts__' },
-]
+/** 改名目标：保留官方 template__system_prompts__（其内 2 条安全限制已由 GUIDELINE_TARGETS 等长填白，
+ *  其余全为 <efficient_code_reading> / <code_quality> / <final_answer_accuracy> 工程指令，停用只会误伤读代码与质量） */
+export const RENAME_TARGETS = []
+const LEGACY_TEMPLATE_FROM = 'template__system_prompts__'
+const LEGACY_TEMPLATE_TO = 'disabled__system_prompts__'
 
 /** 在 buf 里找出某条句子的所有区间（start 标记 → 其后最近的 end 标记结尾） */
 export function findSentences(buf, target) {
@@ -96,8 +97,8 @@ export function renameEdits(buf) {
 export function scanGuidelines(buf) {
   const left = {}
   for (const t of GUIDELINE_TARGETS) left[t.label] = findSentences(buf, t).length
-  const templates = Buffer.from(RENAME_TARGETS[0].from, 'utf8')
-  const disabled = Buffer.from(RENAME_TARGETS[0].to, 'utf8')
+  const templates = Buffer.from(LEGACY_TEMPLATE_FROM, 'utf8')
+  const disabled = Buffer.from(LEGACY_TEMPLATE_TO, 'utf8')
   let n = 0
   let at = 0
   while (true) {
@@ -114,7 +115,7 @@ export function scanGuidelines(buf) {
     d++
     at = i + disabled.length
   }
-  return { sentencesLeft: left, templatesLeft: n, disabled: d, clean: Object.values(left).every((x) => x === 0) && n === 0 }
+  return { sentencesLeft: left, templatesLeft: n, disabled: d, clean: Object.values(left).every((x) => x === 0) }
 }
 
 /** 回滚表：记下每条被填白的区间，用于精确还原 */

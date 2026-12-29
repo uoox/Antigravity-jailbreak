@@ -19,7 +19,7 @@ import * as plugin from '../layers/plugin.mjs'
 import * as envroute from '../layers/envroute.mjs'
 import * as memembed from '../layers/memembed.mjs'
 import * as update from '../layers/update.mjs'
-import { stopDivert, unloadLaunchAgent } from './divert.mjs'
+import { stopDivert } from './divert.mjs'
 import { signAppBundle } from '../util/platform.mjs'
 
 /** 清理各平台开机自启项（直接跑 `agarmor uninstall --apply` 时 wrapper 不会代劳）。
@@ -41,11 +41,16 @@ export function removeAutostart(cfg = {}, io = {}) {
   } else if (platform === 'linux') {
     tryExec('systemctl', ['--user', 'disable', '--now', 'agarmor-divert.service'])
     rmFile(join(configHome, 'systemd', 'user', 'agarmor-divert.service'))
+    tryExec('systemctl', ['--user', 'daemon-reload'])
+    if (cfg?.stateDir) rmFile(join(cfg.stateDir, 'linux-divert.pid'))
   } else if (platform === 'win32') {
     const startup = join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup')
     rmFile(join(startup, 'agarmor-divert.lnk'))
     rmFile(join(startup, '无限N代-反重力-代理.lnk'))
-    tryExec('reg', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'AgArmorDivert', '/f'])
+    try {
+      exec('reg', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'AgArmorDivert', '/f'])
+      removed.push('HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\AgArmorDivert')
+    } catch {}
   }
   return { removed, platform }
 }
@@ -99,7 +104,6 @@ export async function run(cfg, { flags }) {
   const ag = runStep('agent', () => agent.rollback(cfg))
   if (ag.restored || ag.reason === 'no-backup, removed') log.ok('agent: ' + (ag.restored ? '已还原' : '已清理'))
   if (ag && !ag.restored && String(ag.reason || '').startsWith('error:')) fail('agent', ag.reason)
-
   const pl = runStep('plugin', () => plugin.rollback(cfg))
   if (pl?.removed) log.ok('plugin: 已移除侧边栏插件')
 
@@ -113,29 +117,25 @@ export async function run(cfg, { flags }) {
 
   const h = runStep('hooks', () => hooks.rollback(cfg))
   log.ok('hooks: 处理 ' + (Array.isArray(h) ? h.length : 0) + ' 个目标')
-
   const bl = runStep('baseline', () => baseline.rollback(cfg))
   log[bl.restored ? 'ok' : 'warn']('baseline: ' + (bl.restored ? '已还原' : bl.reason))
   if (!bl.restored && (blApplied || String(bl.reason || '').startsWith('error:'))) fail('baseline', bl.reason)
 
-  // macOS：先摘 launchd 自启再停进程，否则 KeepAlive 会在 5 秒后把代理重新拉活
-  const la = unloadLaunchAgent()
-  if (la.removed) log.ok('launchd: 已摘除 ' + la.path)
-  await stopDivert(cfg)
-  log.ok('divert: 已停')
+  // 先摘各平台自启项再停进程，否则 KeepAlive 会把代理重新拉活
   const auto = removeAutostart(cfg)
   if (auto.removed.length) log.ok('self-start: 已移除 ' + auto.removed.length + ' 个开机自启项')
+  await stopDivert(cfg)
+  log.ok('divert: 已停')
 
-  // macOS：还原了 bundle 里的文件 ≠ 签名恢复，必须重签应用才能再次启动
-  const s = signAppBundle(cfg)
+  // macOS：仅当 bundle 内文件确实被还原修改过时才重签（--zero-patch 零改盘卸载不动官方签名）
+  const bundleTouched = Boolean(b.restored || a.restored || u.ok)
+  const s = bundleTouched ? signAppBundle(cfg) : { ok: false, skipped: true }
   if (s.ok) log.ok('sign: 已重签 ' + s.bundle + (s.identityLabel ? '（' + s.identityLabel + '）' : ''))
   else if (!s.skipped) log.error('sign: 重签失败：' + s.err)
 
   clearStamp(cfg)
   log.ok('戳已清')
   log.warn('需要重启 Antigravity 才回到未装甲状态')
-  if (failures.length) {
-    log.warn('卸载有未完成项（退出码 ' + EXIT.ACTION + '）：' + failures.join('; '))
-  }
+  if (failures.length) log.warn('卸载有未完成项（退出码 ' + EXIT.ACTION + '）：' + failures.join('; '))
   return (failures.length || (!s.ok && !s.skipped)) ? EXIT.ACTION : EXIT.OK
 }

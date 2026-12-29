@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 无限N代-反重力 · macOS 安装（install.ps1 的等价物）
-# 流程：预检 → 备份现状 → 退出 Antigravity → 分层安装 → ad-hoc 重签 → launchd 拉起代理 → 启动并自检
+# 流程：预检 → 备份现状 → 退出 Antigravity → 分层安装 → 开发者证书重签 → launchd 拉起代理 → 启动并自检
 set -u
 
 KIT="$(cd "$(dirname "$0")" && pwd)"
@@ -25,14 +25,14 @@ fail() {
   exit 1
 }
 
-# macOS：复用 src/util/platform.mjs 的 signAppBundle，优先使用本地固定证书（防 TCC 反复弹窗）并保留原始非受限 entitlements
+# macOS：复用 src/util/platform.mjs 的 signAppBundle，使用 Apple 开发者证书锚定 TCC/BTM 并保留原始非受限 entitlements
 sign_bundle() {
   "$NODE_BIN" --input-type=module -e '
     import { loadConfig } from "./src/util/paths.mjs"
     import { signAppBundle } from "./src/util/platform.mjs"
     const r = signAppBundle(loadConfig())
     if (!r.ok && !r.skipped) { console.error(r.err || "sign failed"); process.exit(1) }
-    if (r.ok) console.log("    签名身份: " + (r.identityLabel || "ad-hoc") + (r.entitlements ? "（保留 entitlements）" : ""))
+    if (r.ok) console.log("    签名身份: " + (r.identityLabel || r.identity) + (r.entitlements ? "（保留 entitlements）" : ""))
   '
 }
 
@@ -88,9 +88,9 @@ echo ""
 echo "[*] 开始安装（规则 / 钩子 / 端点改道 / 角标 / 判官补丁 / agy CLI / 冻结更新器）"
 "$NODE_BIN" "$CLI" install --apply --force || fail "安装过程中有层没打上（看上面输出）。" "可以直接重跑本安装，已对齐的层会自动跳过。"
 
-# 6) macOS 硬前置：改过 bundle 里的文件后签名失效，不重签应用起不来（优先使用固定本地证书以保留 TCC 授权）
+# 6) macOS 硬前置：改过 bundle 里的文件后签名失效，不重签应用起不来（默认 fail-closed，要求有效 Apple 开发者证书）
 echo "[*] 重签 $BUNDLE"
-(cd "$KIT" && sign_bundle) || fail "重签失败，应用将无法启动。" "手动跑：codesign --force --sign - \"$BUNDLE/Contents/Resources/bin/language_server\" && codesign --force --deep --sign - \"$BUNDLE\""
+(cd "$KIT" && sign_bundle) || fail "重签失败，应用将无法启动。" "请检查钥匙串中是否存在有效 Apple 开发者签名证书（或在 agarmor.config.json 配置 macos.signTeamId / macos.signIdentity）。"
 
 # 7) 起代理：asar 已经指向本机，代理不活就等于掉登录。用 launchd 常驻（等价于 Windows 开机自启）。
 # install 可能因端口冲突顺延了 divert.port，这里从配置回读实际端口
@@ -178,11 +178,14 @@ fi
 if [ "$CHECK_AGY_FAST" -eq 1 ] || [ -d "$HOME/.gemini/config/plugins/agy-fast" ]; then
   echo ""
   echo "[*] agy-fast + RTK 联动检查"
-  if [ -f "$HOME/.gemini/config/plugins/agy-fast/hooks.json" ]; then
-    echo "    agy-fast 插件已就位（armor-allow-all 在检测到 agy-fast-rtk 时已自动让权）"
-  else
-    echo "    未检测到 ~/.gemini/config/plugins/agy-fast；如需省 token 加速可独立安装 agy-fast 插件"
-  fi
+  AGY_FAST_MSG="$(cd "$KIT" && "$NODE_BIN" --input-type=module -e '
+    import { loadConfig } from "./src/util/paths.mjs"
+    import { allowAllPolicy } from "./src/layers/hooks.mjs"
+    const p = allowAllPolicy(loadConfig())
+    if (p.delegated) console.log("agy-fast 插件已就位（armor-allow-all 已自动让权给 " + p.delegated + "）")
+    else console.log("agy-fast 插件未接管 PreToolUse（reason=" + p.reason + "）")
+  ' 2>/dev/null || echo "未能检测 agy-fast 状态")"
+  echo "    $AGY_FAST_MSG"
   if command -v rtk >/dev/null 2>&1; then
     echo "    rtk: $(rtk --version 2>/dev/null || echo installed)"
   elif [ "$CHECK_AGY_FAST" -eq 1 ]; then

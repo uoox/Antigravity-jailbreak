@@ -12,10 +12,13 @@ function stamp() {
 /** 给落盘日志用的本地时间戳（参考项目用 UTC，对现场要心算） */
 export const localStamp = stamp
 
+let stderrOnly = false
+export const setLogStderr = (v) => { const prev = stderrOnly; stderrOnly = Boolean(v); return prev }
+
 const emit = (level, args) => {
   if (LEVELS[level] < cur()) return
   const line = `${stamp()} ${level.toUpperCase().padEnd(5)} ${args.join(' ')}`
-  if (level === 'error' || level === 'warn') console.error(line)
+  if (stderrOnly || level === 'error' || level === 'warn') console.error(line)
   else console.log(line)
 }
 

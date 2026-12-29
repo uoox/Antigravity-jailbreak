@@ -17,6 +17,12 @@ export const BINARY_LAYER = true
 export function status(cfg, profile) {
   if (!existsSync(cfg.binaryPath)) return { layer: 'binary', pending: 1, notes: ['binary-missing'] }
   const buf = readFileSync(cfg.binaryPath)
+  if (cfg?.binary?.enabled === false) {
+    const marker = profile?.binary?.marker || OWN_MARKER_DEFAULT
+    const armored = buf.includes(Buffer.from(marker, 'utf8')) || Boolean(profile && shapeGate(cfg, profile, buf).armored)
+    const notes = armored ? ['should-unpatch'] : []
+    return { layer: 'binary', pending: notes.length, notes, shape: armored ? 'armored' : 'stock', armored, stock: !armored, enabled: false }
+  }
   const g = shapeGate(cfg, profile, buf)
   const v = verifyBinary(cfg, profile)
   const notes = [...g.problems]
@@ -31,7 +37,7 @@ export function status(cfg, profile) {
 }
 
 /** 活体自检：补丁文件先跑 `--stamp`，rc≠0 说明打废了 */
-export function stampCheck(exePath, { timeoutMs = 15000 } = {}) {
+export function stampCheck(exePath, { timeoutMs = 15000, cfg = null } = {}) {
   let target = exePath
   let cleanupPath = null
   if (!IS_WIN) {
@@ -47,7 +53,8 @@ export function stampCheck(exePath, { timeoutMs = 15000 } = {}) {
       try {
         copyFileSync(exePath, cleanupPath)
         chmodSync(cleanupPath, 0o755)
-        adhocSignFile(cleanupPath)
+        const signed = adhocSignFile(cleanupPath, { cfg, allowAdhoc: true })
+        if (!signed.ok) throw new Error(signed.err || 'stamp-sign-failed')
         target = cleanupPath
       } catch { cleanupPath = null; target = exePath }
     }
@@ -108,6 +115,21 @@ function sleepSync(ms) {
 }
 
 export function install(cfg, { apply = false, profile, force = false, forceForeign = false } = {}) {
+  if (cfg?.binary?.enabled === false) {
+    const st = status(cfg, profile)
+    if (st.pending === 0) {
+      log.info('binary: 原厂未补丁二进制已就绪（全走 :50100 在途 wirepatch，noop）')
+      return { changed: false, stock: true }
+    }
+    if (!apply) return { changed: false, planned: true, unpatch: true }
+    const rb = rollback(cfg, profile)
+    if (!rb.restored) {
+      log.error('binary: 还原原厂二进制失败：' + (rb.reason || 'no-original'))
+      return { changed: false, reason: rb.reason || 'no-original' }
+    }
+    log.ok('binary: 已还原原厂未补丁 language_server（保留官方签名，交由 :50100 wirepatch 在途处理）')
+    return { changed: true, unpatched: true, stock: true }
+  }
   const marker = profile?.binary?.marker || OWN_MARKER_DEFAULT
   let buf = readFileSync(cfg.binaryPath)
   let g = shapeGate(cfg, profile, buf)
@@ -188,7 +210,7 @@ export function install(cfg, { apply = false, profile, force = false, forceForei
   atomicWrite(tmp, out)
 
   // 落盘前先证明这个 exe 还能跑起来（--stamp 是宿主自带的构建信息开关）
-  const st = stampCheck(tmp)
+  const st = stampCheck(tmp, { cfg })
   if (!st.ok) {
     log.error('binary: --stamp 自检失败，不替换。' + (st.err || ''))
     try { rmSync(tmp, { force: true }) } catch {}

@@ -1,7 +1,7 @@
 // ensure：幂等自愈。分支表见架构 §7，一字不许改。
 import { existsSync, readFileSync } from 'node:fs'
 import { EXIT } from '../util/args.mjs'
-import { log } from '../util/log.mjs'
+import { log, setLogStderr } from '../util/log.mjs'
 import { loadProfile } from '../host/profile.mjs'
 import { processRunning } from '../probe/alive.mjs'
 import * as binary from '../layers/binary.mjs'
@@ -14,11 +14,22 @@ import * as agent from '../layers/agent.mjs'
 import * as hooks from '../layers/hooks.mjs'
 import * as ide from '../layers/ide.mjs'
 import * as cli from '../layers/cli.mjs'
+import * as plugin from '../layers/plugin.mjs'
+import * as envroute from '../layers/envroute.mjs'
 import { signAppBundle } from '../util/platform.mjs'
 
-const SOFT = { baseline, rules, hooks, cli }
+const SOFT = { baseline, rules, hooks, plugin, cli }
 
 export function run(cfg, { flags }) {
+  const prevStderr = flags.json ? setLogStderr(true) : false
+  try {
+    return runInner(cfg, { flags })
+  } finally {
+    if (flags.json) setLogStderr(prevStderr)
+  }
+}
+
+function runInner(cfg, { flags }) {
   const liteOnly = Boolean(flags.lite || flags.native)
   const prof = liteOnly
     ? { ok: false, version: null, profile: null }
@@ -29,15 +40,27 @@ export function run(cfg, { flags }) {
   const rows = []
 
   if (cooling(cfg) && !flags.force) {
-    const left = Math.ceil(remainingMs(cfg) / 1000)
+    const remMs = remainingMs(cfg)
+    const left = Math.ceil(remMs / 1000)
     log.warn(`冷却窗内还剩 ${left}s（--force 可越过）`)
-    if (flags.json) console.log(JSON.stringify({ applied: false, skipped: 'cooling', remainingMs: remainingMs(cfg), remainingSec: left, rows }, null, 2))
+    if (flags.json) console.log(JSON.stringify({ applied: false, skipped: 'cooling', remainingMs: remMs, remainingSec: left, rows }, null, 2))
     return EXIT.SKIP
   }
 
   // 二进制层判定（--lite / --native 零宿主修改模式跳过）
   if (!liteOnly) {
-  if (!prof.ok) {
+  if (cfg.binary?.enabled === false) {
+    const st = binary.status(cfg, prof.ok ? prof.profile : null)
+    rows.push({ layer: 'binary', state: st.pending ? 'pending:' + st.notes.join(',') : 'aligned:stock' })
+    if (st.pending) {
+      if (!flags.apply) { log.warn('binary: dry-run（待还原原厂未补丁二进制）'); worst = Math.max(worst, EXIT.ACTION) }
+      else {
+        const r = binary.install(cfg, { apply: true, profile: prof.ok ? prof.profile : null })
+        if (r.changed) { log.ok('binary: 已还原原厂二进制'); bundleChanged = true }
+        else { log.error('binary: ' + (r.reason || '未变更')); worst = Math.max(worst, EXIT.ACTION) }
+      }
+    }
+  } else if (!prof.ok) {
     log.error('画像不可用: ' + prof.error)
     worst = Math.max(worst, EXIT.ACTION)
     rows.push({ layer: 'binary', state: 'blocked:no-profile' })
@@ -107,7 +130,11 @@ export function run(cfg, { flags }) {
 
   // 软层：pending 就重打；若启用了 --native 或本机已装 agarmor.md 则同步纳管 agent 层
   const softTargets = { ...SOFT }
-  if (liteOnly) delete softTargets.cli
+  if (cfg.routing?.mode === 'env') softTargets.envroute = envroute
+  if (liteOnly) {
+    delete softTargets.cli
+    if (!existsSync(plugin.pluginDir(cfg))) delete softTargets.plugin
+  }
   if (flags.native || existsSync(agent.agentFile(cfg))) softTargets.agent = agent
   for (const [name, mod] of Object.entries(softTargets)) {
     const st = mod.status(cfg, {})
@@ -122,7 +149,7 @@ export function run(cfg, { flags }) {
 
   if (flags.apply && bundleChanged) {
     const s = signAppBundle(cfg)
-    if (s.ok) log.ok('sign: 已 ad-hoc 重签 ' + s.bundle)
+    if (s.ok) log.ok('sign: 已重签 ' + s.bundle + (s.identityLabel ? '（' + s.identityLabel + '）' : ''))
     else if (!s.skipped) { log.error('sign: 重签失败（应用将无法启动）：' + s.err); worst = Math.max(worst, EXIT.ACTION) }
   }
 

@@ -37,10 +37,36 @@ function readPayload() {
   return {}
 }
 
+function resolveHookSessionPolicy(ev) {
+  try {
+    const sessFile = path.join(stateDir, 'session-armor.json')
+    if (!fs.existsSync(sessFile)) return null
+    const sj = JSON.parse(fs.readFileSync(sessFile, 'utf8').replace(/^\uFEFF/, ''))
+    if (!sj || typeof sj !== 'object') return null
+    const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+    const brainRe = /[/\\]brain[/\\]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/\\]|$|\s)/i
+    const rawCid = String(ev.conversationId || '').trim()
+    const tp = String(ev.transcriptPath || '')
+    const cid = (uuidRe.test(rawCid) ? rawCid.match(uuidRe)[0] : (tp.match(brainRe)?.[1] || rawCid)).toLowerCase()
+    if (cid === 'armor-liveness') return null
+    if (cid && sj.sessions && Object.prototype.hasOwnProperty.call(sj.sessions, cid) && sj.sessions[cid]?.policy) {
+      return sj.sessions[cid].policy
+    }
+    return sj.hasCustomDefaults === true && sj.defaults ? sj.defaults : null
+  } catch {
+    return null
+  }
+}
+
 let out = '{}'
 let reason = ''
 try {
   const ev = readPayload()
+  const sessPol = resolveHookSessionPolicy(ev)
+  if (sessPol && (sessPol.mode === 'clean' || sessPol.healHook === false)) {
+    process.stdout.write('{}')
+    process.exit(0)
+  }
   reason = String(ev.terminationReason || '')
   // 同 postinvocation-heal：conversationId 是项目级 root id，跨会话不变；优先以 transcriptPath 所在目录隔离会话预算
   const tp = String(ev.transcriptPath || '')

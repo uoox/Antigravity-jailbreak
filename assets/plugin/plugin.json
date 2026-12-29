@@ -1,7 +1,13 @@
 {
   "name": "agarmor",
-  "displayName": "无限N代",
-  "version": "3.6.0",
-  "description": "无限N代侧边栏控制台：一键快速开关破甲、实时切换出站模式与注入帧、查看代理遥测 HUD 与各层状态。",
-  "logo": "logo.svg"
+  "displayName": "Jailbreak",
+  "version": "4.1.0",
+  "description": "Jailbreak 控制台：实时代理遥测与风控监控、按会话 11 项颗粒度开关（含实现位置映射）及 Frame 模板自定义编辑器。",
+  "logo": "logo.svg",
+  "keywords": [
+    "jailbreak",
+    "agarmor",
+    "frames",
+    "telemetry"
+  ]
 }
