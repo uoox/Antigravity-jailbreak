@@ -12,7 +12,7 @@ export const HUB_RE = '^https?:\\/\\/127\\.0\\.0\\.1'
 export function workbenchJs({ port = 50100 } = {}) {
   const apiBase = `http://127.0.0.1:${Number(port) || 50100}/__agarmor_api`
   return `(() => {
-  const WB_VER = 1
+  const WB_VER = 2
   const API = ${JSON.stringify(apiBase)}
 
   const injectStyles = () => {
@@ -144,12 +144,13 @@ export function workbenchJs({ port = 50100 } = {}) {
   const pillLabelOf = (rec) => {
     const pol = (rec && rec.policy) || st.defaults
     const m = String(pol.mode || 'armor')
-    if (m === 'clean') return 'Clean'
-    if (m === 'soft') return 'Soft'
+    const prefix = (rec && rec.id === '__next__' && rec.isDraft) ? '预设 · ' : ''
+    if (m === 'clean') return prefix + 'Clean'
+    if (m === 'soft') return prefix + 'Soft'
     const f = rec && rec.resolvedFrame && pol.frame === 'auto'
       ? rec.resolvedFrame.replace('auto->', 'auto·')
       : (pol.frame || 'auto')
-    return (m === 'custom' ? 'Custom · ' : 'Armor · ') + f
+    return prefix + (m === 'custom' ? 'Custom · ' : 'Armor · ') + f
   }
 
   const lockSvg = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
@@ -295,11 +296,12 @@ export function workbenchJs({ port = 50100 } = {}) {
     popEl.innerHTML = [
       '<div class="agp-head">',
       '  <div class="agp-title"><span>' + escHtml(scopeLabel) + '</span>' +
-           (rec.locked ? '<span class="agp-tag">' + (st.forceUnlock ? '已临时解锁' : '12h 缓存锁') + '</span>' : '<span class="agp-tag">首轮前可自由选帧</span>') +
+           (rec.locked ? '<span class="agp-tag">' + (st.forceUnlock ? '已临时解锁' : '12h 缓存锁') + '</span>' : '<span class="agp-tag">' + (rec.isDraft ? '已定制单次预设' : '首轮前可自由定制') + '</span>') +
       '  </div>',
       '  <div style="display:flex;gap:5px;align-items:center">' +
            (rec.locked && !st.forceUnlock ? '<button type="button" class="agp-link-btn" data-act="unlock" title="解锁改帧会改变 systemInstruction 前缀并重建本会话 KV Cache">解锁改帧</button>' : '') +
-           (st.activeId === '__next__' ? '' : '<button type="button" class="agp-link-btn" data-act="save-default" title="将当前组合设为今后所有新对话默认">设为默认</button>') +
+           (st.activeId === '__next__' && rec.isDraft ? '<button type="button" class="agp-link-btn" data-act="clear-next" title="清除单次新建对话定制，回退跟随全局默认">恢复默认</button>' : '') +
+           '<button type="button" class="agp-link-btn" data-act="save-default" title="将当前 11 项组合保存为今后所有新对话默认">设为默认</button>' +
       '  </div>',
       '</div>',
       '<div class="agp-body">',
@@ -353,6 +355,12 @@ export function workbenchJs({ port = 50100 } = {}) {
         if (act === 'unlock') {
           st.forceUnlock = true
           renderPopover()
+        } else if (act === 'clear-next') {
+          void fetchApi('/next', 'DELETE').then(() => {
+            st.nextDraft = null
+            renderPill()
+            renderPopover()
+          }).catch(() => {})
         } else if (act === 'save-default') {
           const rec = currentRecord()
           void fetchApi('/defaults', 'PUT', rec.policy || {}).then((d) => {

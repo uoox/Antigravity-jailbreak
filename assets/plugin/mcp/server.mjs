@@ -54,6 +54,19 @@ const TOOLS = [
     _meta: APP_ONLY_META,
   },
   {
+    name: 'jb_update_next',
+    title: 'Jailbreak Update Next Draft',
+    description: 'App-only: 预设或清除下一次新建对话的 11 项精细开关策略（首轮自动消费并锁定 12h 缓存）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        patch: { type: 'object' },
+        clear: { type: 'boolean' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
     name: 'jb_update_session',
     title: 'Jailbreak Update Session',
     description: 'App-only: 更新或移除指定会话的颗粒度策略。',
@@ -216,6 +229,16 @@ async function handleToolCall(name, args = {}) {
         if (typeof args.defaults.frame === 'string' && args.defaults.frame.trim()) {
           await applySettingsPatch({ frame: args.defaults.frame }).catch(() => {})
         }
+      }
+      const data = await buildFullPayload()
+      return toolReply('ok', data, false)
+    }
+
+    case 'jb_update_next': {
+      if (args.clear === true) {
+        await callDivertApi(port, '/next', 'DELETE')
+      } else {
+        await callDivertApi(port, '/next', 'PUT', args.patch || {})
       }
       const data = await buildFullPayload()
       return toolReply('ok', data, false)

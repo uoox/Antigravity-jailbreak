@@ -336,6 +336,8 @@ export function createJailbreakAppHtml() {
     const state = {
       tab: 'stats',
       data: null,
+      nextGranularOpen: false,
+      expandedSessionId: '',
       selectedFrameId: 'eng',
       creatingNewFrame: false,
       draftSlug: '',
@@ -604,15 +606,64 @@ export function createJailbreakAppHtml() {
         return;
       }
       const def = ov.defaults || { mode: 'armor', frame: 'auto' };
+      const nextDraft = ov.nextDraft && ov.nextDraft.policy ? ov.nextDraft : null;
+      const nextPol = nextDraft ? nextDraft.policy : def;
+      const showNextGranular = Boolean(state.nextGranularOpen || nextDraft);
       const frames = ov.frames || [];
       const catalog = ov.switchCatalog || [];
+      const boolCatalog = catalog.filter((c) => c.kind === 'boolean');
       const sessions = ov.sessions || [];
       const frameOpts = [{ id: 'auto', label: 'auto (按模型严格度+意图自动锁帧)' }, ...frames.map((f) => ({ id: f.id, label: f.id + (f.builtin ? '' : ' *') })), { id: 'none', label: 'none (不注入帧)' }];
+
+      const renderSwitchRows = (pol, attrName, sessId = '') => boolCatalog.map((sw) => {
+        const on = Boolean(pol[sw.key]);
+        const deleg = (sw.key === 'allowTools' && ov.allowToolsDelegated) ? ' <span class="tag">由 ' + esc(ov.allowToolsDelegated) + ' 协同</span>' : '';
+        const extraAttr = sessId ? (' data-sess-target="' + esc(sessId) + '"') : '';
+        return '<tr>' +
+          '<td><div style="font-weight:550">' + esc(sw.title) + deleg + '</div><div class="sub" style="font-size:11.5px">' + esc(sw.desc) + '</div></td>' +
+          '<td><div class="mono" style="font-size:11.5px">' + esc(sw.where) + '</div><div class="sub mono" style="font-size:11px">' + esc(sw.module) + '</div></td>' +
+          '<td><span class="tag ' + (sw.lockedOnFirstTurn ? 'lock' : 'ok') + '">' + (sw.lockedOnFirstTurn ? '首轮锁 12h' : '随时热切') + '</span></td>' +
+          '<td style="text-align:right"><button type="button" class="switch" role="switch" ' + attrName + '="' + esc(sw.key) + '"' + extraAttr + ' aria-checked="' + on + '"></button></td>' +
+        '</tr>';
+      }).join('');
 
       el.innerHTML = [
         '<div class="card">',
         '  <div class="card-head">',
-        '    <div><div class="card-title">新会话默认策略 (Defaults)</div><div class="sub">新建对话未单独指定时自动套用此策略；亦可在对话输入框模型旁胶囊针对单次新对话临时切换</div></div>',
+        '    <div>',
+        '      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">',
+        '        <span class="card-title">下一次新建对话精细预设 (Next New Chat)</span>',
+        '        <span class="tag ' + (nextDraft ? 'ok' : '') + '">' + (nextDraft ? '已武装单次预设 · 首条消息自动绑定' : '当前跟随全局默认') + '</span>',
+        '      </div>',
+        '      <div class="sub">在发起新对话首条消息前单独定制 11 项精细开关与 Frame（不污染全局默认，首轮锁定 12h KV Cache）</div>',
+        '    </div>',
+        '    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">',
+               (nextDraft ? '<button type="button" id="btn-clear-next">清除预设回退默认</button>' : ''),
+        '      <button type="button" id="btn-toggle-next-sw">' + (showNextGranular ? '收起精细开关 ▴' : '展开 11 项精细开关 ▾') + '</button>',
+        '      <div class="seg" id="next-mode-seg">',
+        '        <button type="button" data-next-mode="clean" aria-pressed="' + (nextPol.mode === 'clean') + '">Clean</button>',
+        '        <button type="button" data-next-mode="soft" aria-pressed="' + (nextPol.mode === 'soft') + '">Soft</button>',
+        '        <button type="button" data-next-mode="armor" aria-pressed="' + (nextPol.mode === 'armor' || nextPol.mode === 'custom') + '">Armor</button>',
+        '      </div>',
+        '    </div>',
+        '  </div>',
+        '  <div style="margin-bottom:' + (showNextGranular ? '12px' : '0') + '">',
+        '    <div class="sub" style="margin-bottom:6px">下一次新对话注入帧 (Frame)</div>',
+        '    <div class="chips" id="next-frame-chips">',
+               frameOpts.map((fo) => '<button type="button" class="chip" data-next-frame="' + esc(fo.id) + '" aria-pressed="' + (nextPol.mode !== 'clean' && (nextPol.frame || 'none') === fo.id) + '">' + esc(fo.label) + '</button>').join(''),
+        '    </div>',
+        '  </div>',
+           (showNextGranular ? [
+             '  <table>',
+             '    <thead><tr><th style="width:28%">新建对话精细开关</th><th style="width:44%">实现位置</th><th style="width:16%">KV 缓存策略</th><th style="width:12%;text-align:right">本次新对话</th></tr></thead>',
+             '    <tbody>' + renderSwitchRows(nextPol, 'data-next-sw') + '</tbody>',
+             '  </table>',
+           ].join('') : ''),
+        '</div>',
+
+        '<div class="card" style="margin-top:12px">',
+        '  <div class="card-head">',
+        '    <div><div class="card-title">全局新会话默认策略 (Defaults)</div><div class="sub">所有未单独定制的新建对话默认继承此 11 项组合</div></div>',
         '    <div class="seg" id="def-mode-seg">',
         '      <button type="button" data-def-mode="clean" aria-pressed="' + (def.mode === 'clean') + '">Clean (0字节直通)</button>',
         '      <button type="button" data-def-mode="soft" aria-pressed="' + (def.mode === 'soft') + '">Soft (仅去限)</button>',
@@ -627,29 +678,20 @@ export function createJailbreakAppHtml() {
         '  </div>',
         '  <table>',
         '    <thead><tr><th style="width:28%">颗粒度开关</th><th style="width:44%">实现位置 (架构层 / 拦截点)</th><th style="width:16%">KV 缓存策略</th><th style="width:12%;text-align:right">默认状态</th></tr></thead>',
-        '    <tbody>',
-               catalog.filter((c) => c.kind === 'boolean').map((sw) => {
-                 const on = Boolean(def[sw.key]);
-                 const deleg = (sw.key === 'allowTools' && ov.allowToolsDelegated) ? ' <span class="tag">由 ' + esc(ov.allowToolsDelegated) + ' 协同</span>' : '';
-                 return '<tr>' +
-                   '<td><div style="font-weight:550">' + esc(sw.title) + deleg + '</div><div class="sub" style="font-size:11.5px">' + esc(sw.desc) + '</div></td>' +
-                   '<td><div class="mono" style="font-size:11.5px">' + esc(sw.where) + '</div><div class="sub mono" style="font-size:11px">' + esc(sw.module) + '</div></td>' +
-                   '<td><span class="tag ' + (sw.lockedOnFirstTurn ? 'lock' : 'ok') + '">' + (sw.lockedOnFirstTurn ? '首轮锁 12h' : '随时热切') + '</span></td>' +
-                   '<td style="text-align:right"><button type="button" class="switch" role="switch" data-def-sw="' + esc(sw.key) + '" aria-checked="' + on + '"></button></td>' +
-                 '</tr>';
-               }).join(''),
-        '    </tbody>',
+        '    <tbody>' + renderSwitchRows(def, 'data-def-sw') + '</tbody>',
         '  </table>',
         '</div>',
 
         '<div class="card" style="margin-top:12px">',
-        '  <div class="card-head"><span class="card-title">活跃会话策略覆盖台账</span><span class="sub">共 ' + sessions.length + ' 条已追踪会话</span></div>',
+        '  <div class="card-head"><span class="card-title">活跃会话策略覆盖台账</span><span class="sub">共 ' + sessions.length + ' 条已追踪会话（点「精细」可单独开关该会话全部 11 项）</span></div>',
            (sessions.length ? [
-             '<table><thead><tr><th>会话 ID / 首句摘要</th><th>模型</th><th>轮数</th><th>当前帧</th><th>前缀锁</th><th>快捷切换 (含强制改帧)</th></tr></thead><tbody>',
+             '<table><thead><tr><th>会话 ID / 首句摘要</th><th>模型</th><th>轮数</th><th>当前帧</th><th>前缀锁</th><th>快捷切换与精细开关</th></tr></thead><tbody>',
              sessions.map((s) => {
-               const m = s.policy?.mode || 'armor';
-               const fr = s.resolvedFrame || s.policy?.frame || '-';
-               return '<tr>' +
+               const sp = s.policy || def;
+               const m = sp.mode || 'armor';
+               const fr = s.resolvedFrame || sp.frame || '-';
+               const expanded = state.expandedSessionId === s.id;
+               const mainRow = '<tr>' +
                  '<td><div class="mono" style="font-size:11.5px">' + esc(s.id.slice(0, 8)) + '</div><div class="sub" style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(s.title || '-') + '</div></td>' +
                  '<td class="mono sub">' + esc(s.model || '-') + '</td>' +
                  '<td class="mono sub">' + Number(s.turns || 0) + '</td>' +
@@ -658,15 +700,115 @@ export function createJailbreakAppHtml() {
                  '<td><div style="display:flex;gap:4px;flex-wrap:wrap">' +
                    '<button type="button" data-sess-id="' + esc(s.id) + '" data-sess-mode="clean"' + (m === 'clean' ? ' class="btn-primary"' : '') + '>Clean</button>' +
                    '<button type="button" data-sess-id="' + esc(s.id) + '" data-sess-mode="soft"' + (m === 'soft' ? ' class="btn-primary"' : '') + '>Soft</button>' +
-                   '<button type="button" data-sess-id="' + esc(s.id) + '" data-sess-mode="armor"' + (m === 'armor' ? ' class="btn-primary"' : '') + '>Armor</button>' +
+                   '<button type="button" data-sess-id="' + esc(s.id) + '" data-sess-mode="armor"' + (m === 'armor' || m === 'custom' ? ' class="btn-primary"' : '') + '>Armor</button>' +
+                   '<button type="button" data-sess-expand="' + esc(s.id) + '">' + (expanded ? '收起 ▴' : '精细 ▾') + '</button>' +
                    '<button type="button" data-sess-del="' + esc(s.id) + '" title="清除此会话独立记录，回退默认">移除</button>' +
                  '</div></td>' +
                '</tr>';
+               if (!expanded) return mainRow;
+               const detailRow = '<tr><td colspan="6" style="background:var(--wash);padding:10px 12px">' +
+                 '<div class="sub" style="margin-bottom:6px">会话 ' + esc(s.id.slice(0, 8)) + ' 注入帧与 11 项精细开关（修改首轮锁项会自动重建该会话 KV Cache）</div>' +
+                 '<div class="chips" style="margin-bottom:8px">' +
+                   frameOpts.map((fo) => '<button type="button" class="chip" data-sess-frame="' + esc(fo.id) + '" data-sess-target="' + esc(s.id) + '" aria-pressed="' + (m !== 'clean' && (sp.frame || 'none') === fo.id) + '">' + esc(fo.label) + '</button>').join('') +
+                 '</div>' +
+                 '<table><tbody>' + renderSwitchRows(sp, 'data-sess-sw', s.id) + '</tbody></table>' +
+               '</td></tr>';
+               return mainRow + detailRow;
              }).join(''),
              '</tbody></table>',
            ].join('') : '<div class="sub">暂无已记录会话（发送消息或在输入框旁胶囊点选后即自动出现在此处）</div>'),
         '</div>',
       ].join('');
+
+      $('btn-toggle-next-sw')?.addEventListener('click', () => {
+        state.nextGranularOpen = !showNextGranular;
+        renderPolicyTab();
+      });
+      $('btn-clear-next')?.addEventListener('click', async () => {
+        try {
+          const res = await callTool('jb_update_next', { clear: true });
+          state.nextGranularOpen = false;
+          ingestPayload(res);
+          showToast('已清除单次新建对话预设，回退全局默认');
+        } catch (err) {
+          showToast(err.message || String(err), true);
+        }
+      });
+      el.querySelectorAll('[data-next-mode]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            state.nextGranularOpen = true;
+            const res = await callTool('jb_update_next', { patch: { mode: btn.dataset.nextMode } });
+            ingestPayload(res);
+            showToast('下一次新对话预设已设为 ' + btn.dataset.nextMode);
+          } catch (err) {
+            showToast(err.message || String(err), true);
+          }
+        });
+      });
+      el.querySelectorAll('[data-next-frame]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            state.nextGranularOpen = true;
+            const f = btn.dataset.nextFrame;
+            const patch = nextPol.mode === 'clean' && f !== 'none' ? { mode: 'armor', frame: f } : { frame: f };
+            const res = await callTool('jb_update_next', { patch });
+            ingestPayload(res);
+            showToast('下一次新对话帧已设为 ' + f);
+          } catch (err) {
+            showToast(err.message || String(err), true);
+          }
+        });
+      });
+      el.querySelectorAll('[data-next-sw]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            state.nextGranularOpen = true;
+            const key = btn.dataset.nextSw;
+            const cur = btn.getAttribute('aria-checked') === 'true';
+            const basePatch = nextDraft ? { [key]: !cur } : { ...def, [key]: !cur };
+            const res = await callTool('jb_update_next', { patch: basePatch });
+            ingestPayload(res);
+          } catch (err) {
+            showToast(err.message || String(err), true);
+          }
+        });
+      });
+      el.querySelectorAll('[data-sess-expand]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sid = btn.dataset.sessExpand;
+          state.expandedSessionId = state.expandedSessionId === sid ? '' : sid;
+          renderPolicyTab();
+        });
+      });
+      el.querySelectorAll('[data-sess-frame]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            const id = btn.dataset.sessTarget;
+            const f = btn.dataset.sessFrame;
+            const res = await callTool('jb_update_session', { id, patch: { mode: f === 'none' ? 'soft' : 'armor', frame: f, forceUnlock: true } });
+            ingestPayload(res);
+            showToast('会话 ' + id.slice(0, 8) + ' 注入帧已改为 ' + f);
+          } catch (err) {
+            showToast(err.message || String(err), true);
+          }
+        });
+      });
+      el.querySelectorAll('[data-sess-sw]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            const id = btn.dataset.sessTarget;
+            const key = btn.dataset.sessSw;
+            const cur = btn.getAttribute('aria-checked') === 'true';
+            const lockedItem = boolCatalog.find((c) => c.key === key)?.lockedOnFirstTurn;
+            const patch = lockedItem ? { [key]: !cur, forceUnlock: true } : { [key]: !cur };
+            const res = await callTool('jb_update_session', { id, patch });
+            ingestPayload(res);
+          } catch (err) {
+            showToast(err.message || String(err), true);
+          }
+        });
+      });
 
       el.querySelectorAll('[data-def-mode]').forEach((btn) => {
         btn.addEventListener('click', async () => {

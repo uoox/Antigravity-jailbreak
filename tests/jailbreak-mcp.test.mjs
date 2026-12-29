@@ -102,6 +102,22 @@ test('Jailbreak zero-dependency MCP stdio server handles initialize, tools/list,
     })
     assert.equal(saved.result.isError, false)
     assert.ok(saved.result.structuredContent.overview.frames.some((f) => f.id === 'custom-ctf'))
+
+    const nextSet = await callRpc('tools/call', {
+      name: 'jb_update_next',
+      arguments: { patch: { mode: 'armor', frame: 'eng', reframe: false, probeGate: true } },
+    })
+    assert.equal(nextSet.result.isError, false)
+    assert.equal(nextSet.result.structuredContent.overview.nextDraft.policy.frame, 'eng')
+    assert.equal(nextSet.result.structuredContent.overview.nextDraft.policy.reframe, false)
+    assert.equal(nextSet.result.structuredContent.overview.nextDraft.policy.probeGate, true)
+
+    const nextClr = await callRpc('tools/call', {
+      name: 'jb_update_next',
+      arguments: { clear: true },
+    })
+    assert.equal(nextClr.result.isError, false)
+    assert.equal(nextClr.result.structuredContent.overview.nextDraft, null)
   } finally {
     mcpProc.kill()
     await close()
