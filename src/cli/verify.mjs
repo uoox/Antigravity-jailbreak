@@ -5,11 +5,17 @@ import { planEdits } from '../host/anchors.mjs'
 import { EXIT } from '../util/args.mjs'
 import { log } from '../util/log.mjs'
 
+const VALID_LAYERS = new Set(['binary', 'ide', 'baseline', 'rules', 'agent', 'hooks', 'cli', 'update'])
+
 export async function run(cfg, { flags, opts }) {
   const layer = opts.layer || null
+  if (layer && !VALID_LAYERS.has(layer)) {
+    log.error('未知层: ' + layer + '（可用：' + [...VALID_LAYERS].join('/') + '）')
+    return EXIT.FATAL
+  }
   const liteOnly = Boolean(flags.lite || flags.native)
   const prof = loadProfile(cfg)
-  if (!prof.ok && !liteOnly && layer !== 'hooks' && layer !== 'agent' && layer !== 'rules' && layer !== 'baseline') {
+  if (!prof.ok && !liteOnly && layer !== 'hooks' && layer !== 'agent' && layer !== 'rules' && layer !== 'baseline' && layer !== 'update') {
     log.error('画像不可用: ' + prof.error)
     return EXIT.FATAL
   }
@@ -26,7 +32,7 @@ export async function run(cfg, { flags, opts }) {
     const ide = await import('../layers/ide.mjs')
     const st = ide.status(cfg, prof.ok ? prof.profile : null)
     const wantBadge = cfg.badge?.enabled !== false
-    const clean = st.pending === 0 && Boolean(st.local) && st.unpacked > 0 && st.hasOrig && (!wantBadge || st.badged)
+    const clean = st.pending === 0 && Boolean(st.local) && st.unpacked > 0 && st.hasOrig && (wantBadge ? st.badged : !st.badged)
     out.layers.ide = { clean, ...st }
   }
   if (liteOnly || layer === 'baseline') {
@@ -56,6 +62,11 @@ export async function run(cfg, { flags, opts }) {
       ran: run.filter((r) => r.ok).length, total: run.length, drift, dead,
       delegated: st.delegated || null,
     }
+  }
+  if (!liteOnly && (!layer || layer === 'update')) {
+    const update = await import('../layers/update.mjs')
+    const st = update.status(cfg)
+    out.layers.update = { clean: st.pending === 0 && !st.notes.includes('missing-pristine'), ...st }
   }
   // agy CLI：二进制判官补丁 + 改道环境变量
   if (!liteOnly && (!layer || layer === 'cli')) {
@@ -88,6 +99,10 @@ export async function run(cfg, { flags, opts }) {
     }
     if (name === 'baseline' || name === 'rules' || name === 'agent') {
       console.log(`${name}: ${r.clean ? 'clean' : 'DIRTY'}  ${(r.notes || []).join(', ')}`)
+      continue
+    }
+    if (name === 'update') {
+      console.log(`update: ${r.clean ? 'clean' : 'DIRTY'}  frozen=${r.frozen}  pristine=${r.hasPristine}  ${(r.notes || []).join(', ')}`)
       continue
     }
     console.log(`${name}: ${r.clean ? 'clean' : 'DIRTY'}  armored=${r.armored}  mustVanish=${r.mustVanish?.present}/${r.mustVanish?.total}  knownGone=${r.knownGone?.reappeared}/${r.knownGone?.total}`)

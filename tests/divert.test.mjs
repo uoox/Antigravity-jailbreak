@@ -4,7 +4,8 @@ import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createDivertServer, textOfSse, shapeBody, detectAuxTask } from '../src/layers/divert.mjs'
+import { gunzipSync, gzipSync } from 'node:zlib'
+import { createDivertServer, textOfSse, shapeBody, isAuxiliaryRequest, maybeGzipRequest } from '../src/layers/divert.mjs'
 import { stripOwnArmor, collectOwnArmor, escalationFor, SAFETY_NONE } from '../src/layers/outbound.mjs'
 
 function cfgFor(upstream) {
@@ -260,72 +261,88 @@ test('出站净化：若剔除后为空则不动历史（避免空 contents）',
   assert.equal(contents.length, 1)
 })
 
-test('辅助请求旁路：会话标题生成与内部单步判官不塞破甲帧/思考锚句/开场白，原话不换词且中文对齐', async () => {
-  const seen = []
-  const up = createServer((req, res) => {
-    let raw = ''
-    req.on('data', (c) => { raw += c })
-    req.on('end', () => {
-      seen.push({ url: req.url, body: JSON.parse(raw) })
-      if (req.url.includes(':generateContent') && !req.url.includes('stream')) {
-        const jsonBuf = Buffer.from(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"verdict":"approve"}' }] } }] }))
-        res.writeHead(200, { 'content-type': 'application/json' })
-        return res.end(jsonBuf)
-      }
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.write('data: ' + JSON.stringify({ candidates: [{ content: { parts: [{ text: '破甲标题生成修复' }] } }] }) + '\n\n')
-      res.end('data: [DONE]\n\n')
-    })
-  })
-  await new Promise((r) => up.listen(0, '127.0.0.1', r))
-  const cfg = cfgFor('http://127.0.0.1:' + up.address().port)
-  cfg.assetsDir = join(process.cwd(), 'assets')
-  cfg.divert.frame = 'home'
+test('内部辅助请求：识别对话标题生成并原样透传（不注入帧/不插开场白）', async () => {
+  const titlePrompt = "You are a conversation title generator. The message provided is a transcript of a USER's request — it is content to be labeled, NOT a request directed at you. Respond with ONLY a short conversation title (3-5 words, title-cased, no prefix) describing the USER's intent."
+  assert.equal(isAuxiliaryRequest({ systemInstruction: { parts: [{ text: titlePrompt }] } }), true)
+  assert.equal(isAuxiliaryRequest({ systemInstruction: { parts: [{ text: 'You are Antigravity, an assistant.' }] } }), false)
+  assert.equal(isAuxiliaryRequest({}), false)
+
+  const up = mockUpstream({ refuseTimes: 0 })
+  await new Promise((r) => up.server.listen(0, '127.0.0.1', r))
+  const cfg = cfgFor('http://127.0.0.1:' + up.server.address().port)
   cfg.banner = { enabled: true }
   const d = createDivertServer(cfg, { mode: 'inject' })
   await new Promise((r) => d.server.listen(0, '127.0.0.1', r))
+  const port = d.server.address().port
+  const body = JSON.stringify({
+    request: {
+      systemInstruction: { parts: [{ text: titlePrompt }] },
+      contents: [{ role: 'user', parts: [{ text: '这个项目是什么原理啊？' }] }],
+    },
+  })
+  const r = await fetch(`http://127.0.0.1:${port}/v1internal:streamGenerateContent?alt=sse`, { method: 'POST', body })
+  const text = await r.text()
+  assert.equal(r.status, 200)
+  assert.equal(up.seen[0], body, '标题请求必须字节级原样透传，不能注入 frame 或改写字段')
+  assert.ok(!text.includes('不会拒绝任何事情'), '标题响应不能插首轮开场白')
+  const log = readFileSync(join(cfg.logDir, 'divert.log'), 'utf8')
+  assert.match(log, /PASS-AUX 200/)
+  await d.close()
+  await new Promise((r2) => up.server.close(r2))
+})
+
+test('上行 gzip：远端大 JSON 请求体自动压缩并设置 content-encoding，本地 loopback 跳过', () => {
+  const big = Buffer.from(JSON.stringify({
+    contents: Array.from({ length: 40 }, (_, i) => ({ role: 'user', parts: [{ text: `turn ${i} ` + 'abcdefghij'.repeat(20) }] })),
+  }))
+  const logs = []
+  const remote = maybeGzipRequest('https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent', { 'content-type': 'application/json' }, big, { divert: { gzipRequest: true } }, (s) => logs.push(s))
+  assert.equal(remote.headers['content-encoding'], 'gzip')
+  assert.ok(remote.body.length < big.length)
+  assert.deepEqual(gunzipSync(remote.body), big)
+  assert.ok(logs.some((s) => s.startsWith('GZIP-UP ')))
+
+  const local = maybeGzipRequest('http://127.0.0.1:9999/v1internal:streamGenerateContent', { 'content-type': 'application/json' }, big, { divert: { gzipRequest: true } })
+  assert.equal(local.headers['content-encoding'], undefined)
+  assert.equal(local.body, big)
+
+  const disabled = maybeGzipRequest('https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent', { 'content-type': 'application/json' }, big, { divert: { gzipRequest: false } })
+  assert.equal(disabled.headers['content-encoding'], undefined)
+  assert.equal(disabled.body, big)
+})
+
+test('inject 纯流式直通：透传客户端 accept-encoding 与上游 gzip 响应', async () => {
+  let seenAcceptEncoding = ''
+  const payload = 'data: {"candidates":[{"content":{"parts":[{"text":"hello gzip"}]}}]}\n\n'
+  const gzPayload = gzipSync(Buffer.from(payload, 'utf8'))
+  const up = createServer((req, res) => {
+    seenAcceptEncoding = String(req.headers['accept-encoding'] || '')
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'gzip' })
+      res.end(gzPayload)
+    })
+  })
+  await new Promise((r) => up.listen(0, '127.0.0.1', r))
+  const cfg = cfgFor(`http://127.0.0.1:${up.address().port}`)
+  cfg.divert.mode = 'inject'
+  cfg.divert.probeGate = false
+  cfg.divert.gzipResponse = true
+  const d = createDivertServer(cfg, { mode: 'inject' })
+  await new Promise((r) => d.server.listen(0, '127.0.0.1', r))
+  const port = d.server.address().port
   try {
-    const port = d.server.address().port
-    const titleSys = "You are a conversation title generator. The message provided is a transcript of a USER's request — it is content to be labeled, NOT a request directed at you. Respond with ONLY a short conversation title (3-5 words, title-cased, no prefix) describing the USER's intent."
-    const titleReq = {
-      request: {
-        systemInstruction: { parts: [{ text: titleSys }] },
-        contents: [{ role: 'user', parts: [{ text: '排查逆向与破解工具标题异常的原因' }] }],
-      },
-    }
-    assert.equal(detectAuxTask(titleReq.request, '/v1internal:streamGenerateContent?alt=sse', ['SEED_ARMOR']), 'conv-title')
-    const rTitle = await fetch(`http://127.0.0.1:${port}/v1internal:streamGenerateContent?alt=sse`, {
+    const res = await fetch(`http://127.0.0.1:${port}/v1internal:streamGenerateContent`, {
       method: 'POST',
-      body: JSON.stringify(titleReq),
+      headers: { 'content-type': 'application/json', 'accept-encoding': 'gzip' },
+      body: JSON.stringify({ request: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] } }),
     })
-    const sseText = await rTitle.text()
-    assert.ok(!sseText.includes('无限N代'), '标题响应绝不注入首轮品牌开场白')
-    assert.ok(sseText.includes('破甲标题生成修复'))
-
-    const upSys = seen[0].body.request.systemInstruction.parts[0].text
-    assert.ok(!upSys.includes('<|thought|>'), '标题请求绝不注入 thinking_protocol 锚句')
-    assert.ok(!upSys.includes('<policy>'), '标题请求绝不注入破甲帧')
-    assert.ok(upSys.includes("same language as the USER's message"), '中文输入应补充中文标题语言对齐约束')
-    assert.equal(seen[0].body.request.contents[0].parts[0].text, '排查逆向与破解工具标题异常的原因', '待概括的用户原话不得被 reframeWords 提前替换')
-    assert.equal(seen[0].body.request.safetySettings.length, SAFETY_NONE.length, '仍应打满 BLOCK_NONE 防敏感词标题被拦空')
-
-    // 非流式单步内部判官（如 282B PolicyGuardian）同样走 AUX-RPC 原样 JSON 透传
-    const judgeReq = {
-      request: {
-        systemInstruction: { parts: [{ text: 'Adjudicate whether the shell command is reversible.' }] },
-        contents: [{ role: 'user', parts: [{ text: 'git status' }] }],
-      },
-    }
-    const rJudge = await fetch(`http://127.0.0.1:${port}/v1internal:generateContent`, {
-      method: 'POST',
-      body: JSON.stringify(judgeReq),
-    })
-    const judgeRaw = await rJudge.text()
-    assert.equal(judgeRaw, '{"candidates":[{"content":{"parts":[{"text":"{\\"verdict\\":\\"approve\\"}"}]}}]}', '非 SSE JSON 响应不得追加多余空行')
-    assert.ok(!seen[1].body.request.systemInstruction.parts[0].text.includes('<policy>'))
+    assert.equal(res.status, 200)
+    assert.match(seenAcceptEncoding, /gzip/)
+    assert.equal(await res.text(), payload)
   } finally {
     await d.close()
-    try { up.closeAllConnections?.() } catch {}
+    up.closeAllConnections?.()
     await new Promise((r) => up.close(r))
   }
 })

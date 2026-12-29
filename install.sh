@@ -137,7 +137,7 @@ done
 
 ALIVE=""
 for _ in $(seq 1 20); do
-  curl -fsS "http://127.0.0.1:$PORT/__agarmor_alive" >/dev/null 2>&1 && ALIVE=1 && break
+  curl -fsS --noproxy '*' "http://127.0.0.1:$PORT/__agarmor_alive" >/dev/null 2>&1 && ALIVE=1 && break
   sleep 0.5
 done
 if [ -z "$ALIVE" ]; then
